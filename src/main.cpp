@@ -1,73 +1,66 @@
-// main.cpp — 整體流程（第 1～4 步怎麼串起來）
+// main.cpp
+//
+// 用法：./partitioner <input> <output> [A|B|C|D|base|greedy]
+//   第三個參數可省略（預設 C），只在做實驗比較時用：
+//     A / B / C / D / base  多層流程的各組（說明見 pipeline.h）
+//     greedy                舊的做法 2：原始貪婪（保證放滿）→ SA
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
+#include <string>
 #include <vector>
 #include "checker.h"
-#include "initial.h"
+#include "greedy.h"
 #include "io.h"
-#include "multilevel.h"
 #include "partition.h"
+#include "pipeline.h"
 #include "refine.h"
 #include "timer.h"
 
-static const double TIME_LIMIT = 270.0;   // 留 30 秒餘裕
+#ifndef TIME_LIMIT_SEC
+#define TIME_LIMIT_SEC 270.0      // 留 30 秒餘裕；測試時可用 -DTIME_LIMIT_SEC=60 縮短
+#endif
+static const double TIME_LIMIT = TIME_LIMIT_SEC;
 
 int main(int argc, char** argv) {
-    if (argc != 3) { std::fprintf(stderr, "usage: %s <input> <output>\n", argv[0]); return 1; }
+    if (argc < 3) { std::fprintf(stderr, "usage: %s <input> <output> [A|B|C|D|base|greedy]\n", argv[0]); return 1; }
+    const std::string mode = argc >= 4 ? argv[3] : "C";
     Timer timer;
     std::mt19937 rng(12345);
 
-    // ===== 第 1 步：讀檔、建圖 =====
     Problem prob = readInput(argv[1]);
     const Hypergraph& g = prob.g;
     const Topology& topo = prob.topo;
+    std::fprintf(stderr, "[read]  N=%d K=%d M=%zu  %.2fs\n", g.n, topo.K, g.edges.size(), timer.elapsed());
 
-    std::vector<int> best;        // 目前最佳的合法解（保底）
-    long long bestTlc = -1;
-    auto tryUpdateBest = [&](const std::vector<int>& a) {
-        CheckResult r = evaluate(g, topo, a);
-        if (r.legal && (bestTlc < 0 || r.tlc < bestTlc)) { best = a; bestTlc = r.tlc; }
-    };
-
-    // ===== 第 4 步：multilevel（沒寫完前可以整段跳過，直接走下面的第 2 步）=====
-    std::vector<Level> levels = coarsen(g, topo, /*capRatio=*/0.4,
-                                        /*targetNodes=*/20 * topo.K, rng);
-    std::vector<int> assign;
-    int lv = (int)levels.size() - 1;
-    // 最粗層找不到合法解就往細一層退
-    while (lv >= 0 && !greedyInitial(levels[lv].g, topo, rng, 50, assign)) --lv;
-
-    if (lv >= 0) {
-        for (;; --lv) {
-            Partition p(levels[lv].g, topo, assign);
-            fmRefine(p, timer, TIME_LIMIT, /*maxPasses=*/5);
-            assign = p.assignment();
-            if (lv == 0) break;
-            assign = project(assign, levels[lv - 1].toCoarse);   // 拆一層
+    std::vector<int> result;
+    bool ok = false;
+    Variant var;
+    if (parseVariant(mode, var)) {
+        ok = runPipeline(g, topo, var, timer, TIME_LIMIT, rng, result, /*verbose=*/true);
+    } else if (mode == "greedy") {
+        bool greedyLegal = false;
+        if (simpleGreedy(g, topo, rng, result, &greedyLegal)) {
+            Partition p(g, topo, result);
+            SAResult r = simulatedAnnealing(p, timer, TIME_LIMIT, rng, SAParams{});
+            if (r.foundLegal) { result = r.best; ok = true; }
+            else ok = greedyLegal;
         }
-        tryUpdateBest(assign);
+    } else {
+        std::fprintf(stderr, "unknown mode '%s'\n", mode.c_str());
+        return 1;
     }
 
-    // ===== 第 2 步：直接在原始圖上找初始解（第 4 步失敗時的備案）=====
-    if (bestTlc < 0 && greedyInitial(g, topo, rng, 50, assign)) tryUpdateBest(assign);
-
-    if (bestTlc < 0) {   // 真的找不到合法解：至少輸出一個完整分配
-        std::fprintf(stderr, "warning: no legal solution found\n");
-        writeOutput(argv[2], std::vector<int>(g.n, 0));
+    // 一律經過 checker 才輸出
+    CheckResult r = ok ? evaluate(g, topo, result) : CheckResult{};
+    if (!ok || !r.legal) {
+        std::fprintf(stderr, "warning: no legal solution found%s%s\n",
+                     r.reason.empty() ? "" : ": ", r.reason.c_str());
+        writeOutput(argv[2], result.size() == (size_t)g.n ? result : std::vector<int>(g.n, 0));
         return 0;
     }
-
-    // ===== 第 3 步：在原始圖上用剩下的時間跑 SA =====
-    {
-        Partition p(g, topo, best);
-        std::vector<int> saBest = best;
-        long long saBestTlc = bestTlc;
-        simulatedAnnealing(p, timer, TIME_LIMIT, rng, SAParams{}, saBest, saBestTlc);
-        tryUpdateBest(saBest);      // 一律經過 checker 才採用
-    }
-
-    // ===== 輸出 =====
-    writeOutput(argv[2], best);
-    std::fprintf(stderr, "TLC = %lld, time = %.1fs\n", bestTlc, timer.elapsed());
+    writeOutput(argv[2], result);
+    std::fprintf(stderr, "[done]  mode=%s TLC=%lld  %.2fs\n", mode.c_str(), r.tlc, timer.elapsed());
     return 0;
 }

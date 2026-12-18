@@ -1,11 +1,15 @@
-// initial.h — 合法初始解（原始圖或粗圖都能用）
+// initial.h — 備案：多層分割＋對應＋修復 產生合法初始解
+// （主流程是 greedy.h 的 simpleGreedy + SA；SA 一直找不到合法解時才用這個）
 #pragma once
 #include <random>
 #include <vector>
 #include "types.h"
 
-// 依 BFS 順序（從連線最多的節點開始）把節點放進 FPGA；
-// 只選容量、I/O、link 都合法的 FPGA，其中挑增加 TLC 最少的。
-// 卡死就打亂順序重試，最多 maxTries 次。成功回傳 true，結果寫入 out。
-bool greedyInitial(const Hypergraph& g, const Topology& topo,
-                   std::mt19937& rng, int maxTries, std::vector<int>& out);
+// 兩階段：
+//   A. 區域成長：沿拓樸 BFS 順序逐顆填 FPGA，把連得緊的節點放一起
+//   B. 修復：min-conflicts 局部搜尋，把剩下的 link / I/O 違規修到 0
+// 失敗就換亂數重來，最多 maxTries 次或用完 timeBudgetSec 秒。
+// 成功回傳 true，結果寫入 out（保證合法）。
+bool multilevelInitial(const Hypergraph& g, const Topology& topo,
+                   std::mt19937& rng, int maxTries, std::vector<int>& out,
+                   double timeBudgetSec = 60.0);
