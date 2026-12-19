@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 
 namespace {
 
@@ -76,13 +75,14 @@ SAResult simulatedAnnealing(Partition& p, const Timer& timer, double timeLimit,
     long long maxCost = 1;
     for (int a = 0; a < K; ++a)
         for (int b = 0; b < K; ++b) maxCost = std::max<long long>(maxCost, topo.cost[a][b]);
-    const double lambdaMin = prm.lambda0 > 0 ? prm.lambda0 : 2.0 * maxCost;
+    const double lambdaMin = 2.0 * maxCost;
     double lambda = lambdaMin;
     auto costOf = [&](const Partition::Delta& d) { return (double)d.tlc + lambda * (double)d.viol(); };
 
-    // ---- T0：取樣一些移動，讓一開始「變差移動」的平均接受率約為 startAccept ----
-    double T0 = prm.T0;
-    if (T0 <= 0) {
+    // ---- T0：取樣一些移動的「變差量」，取平均或第 t0Quantile 分位數當基準 ref，
+    //      讓基準大小的變差一開始以 startAccept 的機率被接受：exp(−ref / T0) = startAccept ----
+    double T0 = 1.0;
+    {
         std::vector<double> ups;
         for (int i = 0; i < 4000 && ups.size() < 500; ++i) {
             int v, b, u; Partition::Delta d;
@@ -109,14 +109,12 @@ SAResult simulatedAnnealing(Partition& p, const Timer& timer, double timeLimit,
 
     const double saveGap = std::min(0.2, 0.02 * span);
     double T = T0;
-    long long accepted = 0, lastSaveIter = 0;
     double lastSaveTime = tStart;
 
     for (long long it = 0;; ++it) {
         if ((it & 1023) == 0) {
             double now = timer.elapsed();
             if (now >= timeLimit) break;
-            if (prm.giveUpTime > 0 && !res.foundLegal && now >= prm.giveUpTime) break;
             double prog = (now - tStart) / span;
             T = T0 * std::pow(Tend / T0, prog);
 
@@ -131,11 +129,7 @@ SAResult simulatedAnnealing(Partition& p, const Timer& timer, double timeLimit,
                 (!res.foundLegal || now - lastSaveTime > saveGap)) {
                 saveIfBest();
                 lastSaveTime = now;
-                lastSaveIter = it;
             }
-            if (prm.verbose && (it & ((1 << 20) - 1)) == 0)
-                std::fprintf(stderr, "[SA] t=%.1fs T=%.3g λ=%.1f tlc=%lld link=%lld io=%lld best=%lld acc=%lld\n",
-                             now, T, lambda, p.tlc(), p.linkViol(), p.ioOver(), res.bestTlc, accepted);
         }
 
         int v, b, u; Partition::Delta d;
@@ -144,11 +138,9 @@ SAResult simulatedAnnealing(Partition& p, const Timer& timer, double timeLimit,
         if (c <= 0 || U(rng) < std::exp(-c / T)) {
             if (u < 0) p.move(v, b);
             else p.swap(v, u);
-            ++accepted;
         }
         res.iters = it;
     }
     saveIfBest();
-    (void)lastSaveIter;
     return res;
 }

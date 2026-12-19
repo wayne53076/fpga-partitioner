@@ -166,21 +166,3 @@ FMStats fmRefine(Partition& p, const Timer& timer, double deadline,
     return st;
 }
 
-int perturb(Partition& p, double frac, std::mt19937& rng) {
-    const Hypergraph& g = p.graph();
-    std::vector<int> boundary, buf;
-    for (int v = 0; v < g.n; ++v) {
-        p.neighborTargets(v, buf);
-        if (!buf.empty()) boundary.push_back(v);
-    }
-    if (boundary.empty()) return 0;
-    std::shuffle(boundary.begin(), boundary.end(), rng);
-    int want = std::max(1, (int)(frac * boundary.size())), moved = 0;
-    for (int i = 0; i < (int)boundary.size() && moved < want; ++i) {
-        int v = boundary[i];
-        p.neighborTargets(v, buf);
-        std::shuffle(buf.begin(), buf.end(), rng);
-        for (int to : buf) if (p.canMove(v, to)) { p.move(v, to); ++moved; break; }
-    }
-    return moved;
-}

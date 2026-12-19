@@ -32,5 +32,3 @@ struct FMStats {
 FMStats fmRefine(Partition& p, const Timer& timer, double deadline,
                  std::mt19937& rng, const FMParams& prm);
 
-// 擾動：隨機挑 frac 比例的邊界節點，搬到容量允許的隨機鄰居 FPGA。回傳實際搬了幾個。
-int perturb(Partition& p, double frac, std::mt19937& rng);

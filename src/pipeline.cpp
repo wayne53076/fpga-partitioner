@@ -3,34 +3,11 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <cstdlib>
-#include <memory>
 #include "fm.h"
 #include "initial.h"
 #include "multilevel.h"
 #include "partition.h"
 #include "refine.h"
-
-bool parseVariant(const std::string& s, Variant& v) {
-    if (s == "A") v = Variant::A_FM;
-    else if (s == "B") v = Variant::B_SA;
-    else if (s == "C") v = Variant::C_FMSA;
-    else if (s == "D") v = Variant::D_ENDS;
-    else if (s == "base") v = Variant::BASE;
-    else return false;
-    return true;
-}
-
-const char* variantName(Variant v) {
-    switch (v) {
-        case Variant::A_FM: return "A(FM)";
-        case Variant::B_SA: return "B(SA)";
-        case Variant::C_FMSA: return "C(FM+SA)";
-        case Variant::D_ENDS: return "D(ends only)";
-        case Variant::BASE: return "base";
-    }
-    return "?";
-}
 
 namespace {
 
@@ -39,69 +16,46 @@ SAParams lowTempSA() {
     prm.startAccept = SA_START_ACCEPT;
     prm.Tend_ratio = SA_TEND_RATIO;
     prm.t0Quantile = SA_T0_QUANTILE;
-    prm.giveUpTime = 0;
-    if (std::getenv("SA_VERBOSE")) prm.verbose = true;   // 除錯用
     return prm;
-}
-
-// 在某一層上微調 a（就地更新為這段時間內最好的合法解）
-void refineLevel(const Hypergraph& gl, const Topology& topo, std::vector<int>& a,
-                 bool useSA, const Timer& timer, double deadline, std::mt19937& rng,
-                 int& passes) {
-    Partition p(gl, topo, a);
-    if (useSA) {
-        SAResult r = simulatedAnnealing(p, timer, deadline, rng, lowTempSA());
-        if (r.foundLegal) a = r.best;
-    } else {
-        FMStats st = fmRefine(p, timer, deadline, rng, FMParams{});
-        passes = st.passes;
-        if (p.legal()) a = p.assignment();
-    }
 }
 
 }  // namespace
 
-bool runPipeline(const Hypergraph& g, const Topology& topo, Variant var,
+bool runPipeline(const Hypergraph& g, const Topology& topo,
                  const Timer& timer, double tEnd, std::mt19937& rng,
                  std::vector<int>& out, bool verbose) {
     auto now = [&]() { return timer.elapsed(); };
-    auto tlcOf = [&](const Hypergraph& gl, const std::vector<int>& a) {
-        Partition p(gl, topo, a);
-        return p.tlc();
-    };
 
     // ===== S1 打包 =====
     std::vector<Level> levels = coarsen(g, topo, /*capRatio=*/0.2,
                                         /*targetNodes=*/std::max(30 * topo.K, 200), rng);
     const int L = (int)levels.size() - 1;
     if (verbose)
-        std::fprintf(stderr, "[S1] %s: %d levels, coarsest n=%d  %.2fs\n",
-                     variantName(var), L + 1, levels[L].g.n, now());
+        std::fprintf(stderr, "[S1] %d levels, coarsest n=%d  %.2fs\n", L + 1, levels[L].g.n, now());
 
-    // ===== S2 最粗層初始解 =====
-    const double s2End = std::min(tEnd, now() + S2_FRAC * tEnd);
-    std::vector<int> a;
+    // ===== S2 最粗層初始分配 =====
+    // 產生的分配一定符合容量，但可能還有 link / I/O 違規（交給後面的 FM / SA 修）。
+    // 只有容量放不下（包裹太大）時，才退到細一層再試。
+    std::vector<int> assign;
+    bool legal = false;
     int lv = L;
     for (; lv >= 0; --lv) {
-        double budget = s2End - now();
-        if (budget <= 0) { lv = -1; break; }
-        if (multilevelInitial(levels[lv].g, topo, rng, /*maxTries=*/1000, a, budget)) break;
+        if (initialPartition(levels[lv].g, topo, rng, assign, legal)) break;
     }
     if (lv < 0) {
-        if (verbose) std::fprintf(stderr, "[S2] no legal solution  %.2fs\n", now());
+        if (verbose) std::fprintf(stderr, "[S2] capacity infeasible  %.2fs\n", now());
         return false;
     }
-    if (verbose)
-        std::fprintf(stderr, "[S2] legal at level %d (n=%d) TLC=%lld  %.2fs\n",
-                     lv, levels[lv].g.n, tlcOf(levels[lv].g, a), now());
-
-    if (var == Variant::BASE) {
-        for (int l = lv; l > 0; --l) a = project(a, levels[l - 1].toCoarse);
-        out = a;
-        return true;
+    if (verbose) {
+        Partition p(levels[lv].g, topo, assign);
+        std::fprintf(stderr, "[S2] level %d (n=%d) TLC=%lld violation=%lld%s  %.2fs\n",
+                     lv, levels[lv].g.n, p.tlc(), p.violation(), legal ? " (legal)" : "", now());
     }
 
-    // ===== S3 逐層拆包（第 lv 層 ~ 第 1 層）=====
+    // ===== S3 逐層拆包（第 lv 層 ~ 第 1 層），每層跑 FM =====
+    // 拆包時每個原始節點都留在它包裹的 FPGA 上，所以投影前後 TLC、違規量都完全不變。
+    // FM 的成本是 TLC + λ × 違規（λ 很大），所以不合法的起點會先被修；
+    // 只要違規量沒有變多，就採用 FM 的結果（起點合法時，等於要求結果也合法）。
     const double s3Budget = S3_FRAC * std::max(0.0, tEnd - now());
     double W = 0;
     for (int l = lv; l >= 1; --l) W += levels[l].g.n;
@@ -110,59 +64,56 @@ bool runPipeline(const Hypergraph& g, const Topology& topo, Variant var,
         const double share = (W > 0 ? s3Budget * levels[l].g.n / W : 0.0) + carry;
         const double t0 = now();
         const double dl = std::min(tEnd, t0 + share);
-        const bool doRefine = !(var == Variant::D_ENDS && l != lv);
-        long long before = verbose ? tlcOf(levels[l].g, a) : 0;
+        long long tlcBefore = 0, violBefore = 0, tlcAfter = 0, violAfter = 0;
         int passes = 0;
-        if (doRefine && dl > t0)
-            refineLevel(levels[l].g, topo, a, var == Variant::B_SA, timer, dl, rng, passes);
+        {
+            Partition p(levels[l].g, topo, assign);
+            tlcBefore = p.tlc(); violBefore = p.violation();
+            tlcAfter = tlcBefore; violAfter = violBefore;
+            if (dl > t0) {
+                FMStats st = fmRefine(p, timer, dl, rng, FMParams{});
+                passes = st.passes;
+                if (p.violation() <= violBefore && p.capOverflow() == 0) {
+                    assign = p.assignment();
+                    tlcAfter = p.tlc(); violAfter = p.violation();
+                }
+            }
+        }
         carry = std::max(0.0, dl - now());
         if (verbose)
-            std::fprintf(stderr, "[S3] level %2d n=%7d TLC %lld -> %lld  budget %.2fs used %.2fs%s  passes=%d\n",
-                         l, levels[l].g.n, before, tlcOf(levels[l].g, a), share, now() - t0,
-                         doRefine ? "" : " (skipped)", passes);
-        a = project(a, levels[l - 1].toCoarse);
+            std::fprintf(stderr, "[S3] level %2d n=%7d TLC %lld -> %lld  violation %lld -> %lld  "
+                         "budget %.2fs used %.2fs  passes=%d\n",
+                         l, levels[l].g.n, tlcBefore, tlcAfter, violBefore, violAfter,
+                         share, now() - t0, passes);
+        assign = project(assign, levels[l - 1].toCoarse);
     }
 
-    // ===== S4 最細層 =====
-    auto pp = std::make_unique<Partition>(g, topo, a);
-    const Partition& p0 = *pp;
-    std::vector<int> best = a;
-    long long bestTlc = p0.tlc();
-    auto keepIfBetter = [&](const std::vector<int>& cand, long long t) {
-        if (t < bestTlc) { best = cand; bestTlc = t; }
-    };
-    if (verbose) std::fprintf(stderr, "[S4] start TLC=%lld  %.2fs\n", bestTlc, now());
-
-    if (var == Variant::B_SA) {
-        SAResult r = simulatedAnnealing(*pp, timer, tEnd, rng, lowTempSA());
-        if (r.foundLegal) keepIfBetter(r.best, r.bestTlc);
+    // ===== S4 最細層：FM 跑到收斂，剩下的時間給低溫 SA =====
+    // best：目前最好的合法解；fallback：完全沒有合法解時，違規最少的分配
+    std::vector<int> best, fallback = assign;
+    long long bestTlc = -1, fallbackViol;
+    {
+        Partition p(g, topo, assign);
+        fallbackViol = p.violation();
+        if (p.legal()) { best = assign; bestTlc = p.tlc(); }
+        if (verbose) std::fprintf(stderr, "[S4] start TLC=%lld violation=%lld  %.2fs\n",
+                                  p.tlc(), p.violation(), now());
+        FMStats st = fmRefine(p, timer, tEnd, rng, FMParams{});
+        if (p.legal() && (bestTlc < 0 || p.tlc() < bestTlc)) { best = p.assignment(); bestTlc = p.tlc(); }
+        else if (bestTlc < 0 && p.violation() < fallbackViol) { fallback = p.assignment(); fallbackViol = p.violation(); }
+        if (verbose) std::fprintf(stderr, "[S4] FM passes=%d TLC=%lld violation=%lld  %.2fs\n",
+                                  st.passes, p.tlc(), p.violation(), now());
+    }
+    if (now() < tEnd) {
+        // 有合法解就從它開始降 TLC；沒有就從違規最少的分配開始（SA 的 λ 會自動調大，逼它修違規）
+        Partition q(g, topo, bestTlc >= 0 ? best : fallback);
+        SAResult r = simulatedAnnealing(q, timer, tEnd, rng, lowTempSA());
+        if (r.foundLegal && (bestTlc < 0 || r.bestTlc < bestTlc)) { best = r.best; bestTlc = r.bestTlc; }
         if (verbose) std::fprintf(stderr, "[S4] SA iters=%lld best=%lld  %.2fs\n", r.iters, bestTlc, now());
-    } else {
-        // 第一段：FM 跑到收斂（A、C、D 都一樣）
-        FMStats st = fmRefine(*pp, timer, tEnd, rng, FMParams{});
-        if (pp->legal()) keepIfBetter(pp->assignment(), pp->tlc());
-        if (verbose) std::fprintf(stderr, "[S4] FM passes=%d TLC=%lld  %.2fs\n", st.passes, bestTlc, now());
-
-        if (var == Variant::A_FM) {
-            // 第二段：擾動 + FM，比最佳差就退回最佳
-            int rounds = 0, improved = 0;
-            while (now() < tEnd) {
-                perturb(*pp, PERTURB_FRAC, rng);
-                fmRefine(*pp, timer, tEnd, rng, FMParams{});
-                ++rounds;
-                if (pp->legal() && pp->tlc() < bestTlc) { keepIfBetter(pp->assignment(), pp->tlc()); ++improved; }
-                else if (now() < tEnd) pp = std::make_unique<Partition>(g, topo, best);   // 退回最佳
-            }
-            if (verbose) std::fprintf(stderr, "[S4] perturb rounds=%d improved=%d best=%lld  %.2fs\n",
-                                      rounds, improved, bestTlc, now());
-        } else {
-            // 第二段（C、D）：低溫 SA 用完剩下的時間
-            Partition q(g, topo, best);
-            SAResult r = simulatedAnnealing(q, timer, tEnd, rng, lowTempSA());
-            if (r.foundLegal) keepIfBetter(r.best, r.bestTlc);
-            if (verbose) std::fprintf(stderr, "[S4] SA iters=%lld best=%lld  %.2fs\n", r.iters, bestTlc, now());
-        }
     }
-    out = best;
-    return true;
+
+    if (bestTlc >= 0) { out = best; return true; }
+    out = fallback;                                  // 沒有合法解：至少輸出違規最少的
+    if (verbose) std::fprintf(stderr, "[S4] no legal solution, violation=%lld\n", fallbackViol);
+    return false;
 }

@@ -1,12 +1,12 @@
 CXX      = g++
 CXXFLAGS = -O2 -std=c++17 -Wall
 SRCS     = $(wildcard src/*.cpp)
+HDRS     = $(wildcard src/*.h)
 
-partitioner: $(SRCS) $(wildcard src/*.h)
+partitioner: $(SRCS) $(HDRS)
 	$(CXX) $(CXXFLAGS) -o $@ $(SRCS)
-
-debug: CXXFLAGS = -O0 -g -std=c++17 -Wall -DDEBUG_CHECK -fsanitize=address,undefined
-debug: partitioner
 
 clean:
 	rm -f partitioner
+
+.PHONY: clean

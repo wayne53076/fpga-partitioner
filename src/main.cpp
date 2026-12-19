@@ -1,59 +1,34 @@
-// main.cpp
-//
-// 用法：./partitioner <input> <output> [A|B|C|D|base|greedy]
-//   第三個參數可省略（預設 C），只在做實驗比較時用：
-//     A / B / C / D / base  多層流程的各組（說明見 pipeline.h）
-//     greedy                舊的做法 2：原始貪婪（保證放滿）→ SA
-#include <algorithm>
+// main.cpp — 用法：./partitioner <input> <output>
 #include <cstdio>
-#include <cstdlib>
 #include <random>
-#include <string>
 #include <vector>
 #include "checker.h"
-#include "greedy.h"
 #include "io.h"
-#include "partition.h"
 #include "pipeline.h"
-#include "refine.h"
 #include "timer.h"
 
-#ifndef TIME_LIMIT_SEC
-#define TIME_LIMIT_SEC 270.0      // 留 30 秒餘裕；測試時可用 -DTIME_LIMIT_SEC=60 縮短
-#endif
-static const double TIME_LIMIT = TIME_LIMIT_SEC;
+// 每筆測資限時 300 秒；留 30 秒餘裕給讀檔、寫檔和評分機器的速度差異
+static constexpr double TIME_LIMIT = 270.0;
 
 int main(int argc, char** argv) {
-    if (argc < 3) { std::fprintf(stderr, "usage: %s <input> <output> [A|B|C|D|base|greedy]\n", argv[0]); return 1; }
-    const std::string mode = argc >= 4 ? argv[3] : "C";
+    if (argc != 3) {
+        std::fprintf(stderr, "usage: %s <input> <output>\n", argv[0]);
+        return 1;
+    }
     Timer timer;
     std::mt19937 rng(12345);
 
     Problem prob = readInput(argv[1]);
     const Hypergraph& g = prob.g;
     const Topology& topo = prob.topo;
-    std::fprintf(stderr, "[read]  N=%d K=%d M=%zu  %.2fs\n", g.n, topo.K, g.edges.size(), timer.elapsed());
+    std::fprintf(stderr, "[read] N=%d K=%d M=%zu  %.2fs\n", g.n, topo.K, g.edges.size(), timer.elapsed());
 
     std::vector<int> result;
-    bool ok = false;
-    Variant var;
-    if (parseVariant(mode, var)) {
-        ok = runPipeline(g, topo, var, timer, TIME_LIMIT, rng, result, /*verbose=*/true);
-    } else if (mode == "greedy") {
-        bool greedyLegal = false;
-        if (simpleGreedy(g, topo, rng, result, &greedyLegal)) {
-            Partition p(g, topo, result);
-            SAResult r = simulatedAnnealing(p, timer, TIME_LIMIT, rng, SAParams{});
-            if (r.foundLegal) { result = r.best; ok = true; }
-            else ok = greedyLegal;
-        }
-    } else {
-        std::fprintf(stderr, "unknown mode '%s'\n", mode.c_str());
-        return 1;
-    }
+    bool ok = runPipeline(g, topo, timer, TIME_LIMIT, rng, result, /*verbose=*/true);
 
-    // 一律經過 checker 才輸出
-    CheckResult r = ok ? evaluate(g, topo, result) : CheckResult{};
+    // 一律經過完整檢查才輸出
+    CheckResult r;
+    if (result.size() == (size_t)g.n) r = evaluate(g, topo, result);
     if (!ok || !r.legal) {
         std::fprintf(stderr, "warning: no legal solution found%s%s\n",
                      r.reason.empty() ? "" : ": ", r.reason.c_str());
@@ -61,6 +36,6 @@ int main(int argc, char** argv) {
         return 0;
     }
     writeOutput(argv[2], result);
-    std::fprintf(stderr, "[done]  mode=%s TLC=%lld  %.2fs\n", mode.c_str(), r.tlc, timer.elapsed());
+    std::fprintf(stderr, "[done] TLC=%lld  %.2fs\n", r.tlc, timer.elapsed());
     return 0;
 }

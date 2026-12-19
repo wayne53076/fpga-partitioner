@@ -1,15 +1,15 @@
-// initial.h — 備案：多層分割＋對應＋修復 產生合法初始解
-// （主流程是 greedy.h 的 simpleGreedy + SA；SA 一直找不到合法解時才用這個）
+// initial.h — 在某一層的圖上產生初始分配（pipeline 的 S2 用）
 #pragma once
 #include <random>
 #include <vector>
 #include "types.h"
 
-// 兩階段：
-//   A. 區域成長：沿拓樸 BFS 順序逐顆填 FPGA，把連得緊的節點放一起
-//   B. 修復：min-conflicts 局部搜尋，把剩下的 link / I/O 違規修到 0
-// 失敗就換亂數重來，最多 maxTries 次或用完 timeBudgetSec 秒。
-// 成功回傳 true，結果寫入 out（保證合法）。
-bool multilevelInitial(const Hypergraph& g, const Topology& topo,
-                   std::mt19937& rng, int maxTries, std::vector<int>& out,
-                   double timeBudgetSec = 60.0);
+// 重複「分割 → 對應」產生候選：
+//   分割：先不管拓樸（假設全連接、I/O 無上限），在容量限制下切成 K 份，讓切割量越少越好
+//   對應：決定每一份放到哪顆真正的 FPGA，讓通訊多的兩份落在有 link、成本低的 FPGA 上
+// 找到合法的候選就直接停；
+// 否則最多產生 8 個候選初始解，回傳違規最少的那個。
+// 
+// 回傳 true：out 是一個符合容量的分配；legal 表示它是否也滿足 link 和 I/O。
+// 回傳 false：容量放不下（例如包裹太大），沒有任何候選。
+bool initialPartition(const Hypergraph& g, const Topology& topo, std::mt19937& rng, std::vector<int>& out, bool& legal);

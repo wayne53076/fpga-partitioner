@@ -2,9 +2,6 @@
 #include "partition.h"
 
 #include <algorithm>
-#include <cstdio>
-#include <cstdlib>
-#include "checker.h"
 
 Partition::Partition(const Hypergraph& g, const Topology& topo, const std::vector<int>& init)
     : g_(g), topo_(topo), assign_(init) {
@@ -250,16 +247,5 @@ void Partition::fastGains(int v, const std::vector<int>& targets, double lambda,
         };
         const double before = contrib(a);
         for (int i = 0; i < T; ++i) out[i] += contrib(targets[i]) - before;
-    }
-}
-
-void Partition::selfCheck() const {
-    CheckResult r = evaluate(g_, topo_, assign_);
-    bool legalInc = violation() == 0 && capOverflow() == 0;
-    if (r.tlc != tlc_ || r.legal != legalInc) {
-        std::fprintf(stderr, "[Partition::selfCheck] mismatch: evaluate tlc=%lld legal=%d, "
-                     "incremental tlc=%lld link=%lld io=%lld cap=%lld\n",
-                     r.tlc, (int)r.legal, tlc_, linkW_, ioOver_, capOverflow());
-        std::abort();
     }
 }

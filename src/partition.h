@@ -1,4 +1,4 @@
-// partition.h — 增量維護的分配狀態（SA / FM 共用的核心）
+// partition.h — 增量維護的分配狀態（FM / SA 共用的核心）
 //
 // 除了 TLC，也維護兩種違規量，讓 SA 可以從不合法的解出發，把違規放進懲罰：
 //   linkViol = Σ w × (落在「和 source 沒有 link 的 FPGA」上的 sink 數)
@@ -56,18 +56,13 @@ public:
     // 若目前沒有任何 I/O 超出，搬移只可能增加 I/O 超出，所以 moveDelta 的成本 >= 這裡的值。
     void fastGains(int v, const std::vector<int>& targets, double lambda, std::vector<double>& out);
 
-    // debug 用：拿 evaluate() 從頭算的結果對照增量值，不一致就 abort
-    void selfCheck() const;
 
 private:
     using CntList = std::vector<std::pair<int, int>>;   // (fpga, sink 數)，只存 > 0 的
 
     // 稠密計數表：dense_[e * K + f] = 超邊 e 在 FPGA f 上的 sink 數。
     // M × K 太大（超過 DENSE_LIMIT 個整數）時不建立，cnt() 退回列表查找。
-#ifndef PARTITION_DENSE_LIMIT
-#define PARTITION_DENSE_LIMIT 300000000LL                     // 約 1.2 GB
-#endif
-    static constexpr long long DENSE_LIMIT = PARTITION_DENSE_LIMIT;
+    static constexpr long long DENSE_LIMIT = 300000000LL;   // 約 1.2 GB
     std::vector<int> dense_;
     int cnt(int e, int f) const;
     void cntAddE(int e, int f, int d);
