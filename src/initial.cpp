@@ -7,9 +7,10 @@
 //             分割時（Builder、descend）說的「FPGA」都是虛擬 FPGA。
 //   切割成本 C  C = Σ（每條超邊 e）w(e) ×（e 的節點分布在幾顆 FPGA − 1）。
 //             在虛擬拓樸上，TLC 就等於 C。LocalSearch 直接算 C（變數 cut）。
-//   違規量 V   V = linkW + ioOver（不含容量，容量為硬限制）。Probe 在實體拓樸上算。
-//             linkW  ：sink 所在 FPGA 和 source 所在 FPGA 沒有 link 時，每個這樣的 sink 算 w
-//             ioOver ：所有 FPGA 的 max(0, IO 用量 − IO 上限) 加總
+//   違規量 V   V = linkViol + ioOver（不含容量，容量為硬限制）。Probe 在實體拓樸上算。
+//              linkViol = Σ（每個 sink）w，只算「所在 FPGA 和 source 所在 FPGA 沒有 link」的 sink
+//              （以 sink 數計：超邊的 sink 一個一個搬走時，違規量才會逐步下降）
+//              ioOver   = Σ（每顆 FPGA）max(0, IO 用量 − IO 上限)
 //   目標量    分割時每顆虛擬 FPGA 要填到的量 ≈ 總需求 × 它的容量 / 總容量（type 1、type 2 各一個）
 //   gain      區域成長時，節點 u 和目前這顆虛擬 FPGA 裡的節點共用的超邊權重加總（同一條超邊上
 //             每有一個節點在這顆裡就加一次 w）。是 C 會省多少的估計值，不精確。
@@ -261,6 +262,7 @@ struct LocalSearch {
         return dT;
     }
 
+    // 把 v 從 fromF 搬到 toF，更新 C、FPGA 容量
     void move(int v, int toF) {
         const int fromF = assign[v];
         for (int e : g.srcOf[v]) applyEdge(e, fromF, -1);
@@ -329,7 +331,7 @@ struct LocalSearch {
 // 評估候選：在一個完整的分配上（實體拓樸），算出違規量 V 和容量超出量。
 //   violation() 回傳 V（用在 initialPartition 評估候選）
 struct Probe {
-    long long linkW = 0, ioOver = 0;             // 見檔頭定義
+    long long linkViol = 0, ioOver = 0;          // 見檔頭定義
     long long capOver = 0;                       // 所有 FPGA 的容量超出量加總
 
     Probe(const Hypergraph& g, const Topology& topo, const std::vector<int>& assign) {
@@ -352,7 +354,7 @@ struct Probe {
                 if (f == srcF) continue;         // sink 和 source 在同一顆 FPGA
                 any = true;
                 ioUsed[f] += w;                  // FPGA f 要用 w 個腳位接收
-                if (!topo.reachable(srcF, f)) linkW += w * p.second;   // 兩個 FPGA 沒有 link，更新 linkW
+                if (!topo.reachable(srcF, f)) linkViol += w * p.second;   // 兩個 FPGA 沒有 link，更新 linkViol
             }
             if (any) ioUsed[srcF] += w;          // source 那顆要用 w 個腳位送出
         }
@@ -363,7 +365,7 @@ struct Probe {
     }
 
     long long capOverflow() const { return capOver; }
-    long long violation() const { return linkW + ioOver; }
+    long long violation() const { return linkViol + ioOver; }
 };
 
 // 對應：決定每顆虛擬 FPGA 放到哪顆實體 FPGA（一個排列 π），讓通訊多的兩顆落在有 link、成本低的實體 FPGA 對上。

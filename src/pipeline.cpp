@@ -61,22 +61,20 @@ bool runPipeline(const Hypergraph& g, const Topology& topo,
     for (int l = lv; l >= 1; --l) W += levels[l].g.n;
     double carry = 0;
     for (int l = lv; l >= 1; --l) {
-        const double share = (W > 0 ? s3Budget * levels[l].g.n / W : 0.0) + carry;
+        const double share = (W > 0 ? s3Budget * levels[l].g.n / W : 0.0) + carry; // 分配每層的時間，node 數越多時間越長
         const double t0 = now();
         const double dl = std::min(tEnd, t0 + share);
-        long long tlcBefore = 0, violBefore = 0, tlcAfter = 0, violAfter = 0;
+        long long tlcBefore = 0, violBefore = 0, tlcAfter = 0, violAfter = 0; // for log
         int passes = 0;
         {
-            Partition p(levels[l].g, topo, assign);
+            Partition p(levels[l].g, topo, assign); // Partition 只依賴於這一層的 graph、topology、node 所在的 FPGA
             tlcBefore = p.tlc(); violBefore = p.violation();
             tlcAfter = tlcBefore; violAfter = violBefore;
             if (dl > t0) {
                 FMStats st = fmRefine(p, timer, dl, rng, FMParams{});
                 passes = st.passes;
-                if (p.violation() <= violBefore && p.capOverflow() == 0) {
-                    assign = p.assignment();
-                    tlcAfter = p.tlc(); violAfter = p.violation();
-                }
+                assign = p.assignment();
+                tlcAfter = p.tlc(); violAfter = p.violation();
             }
         }
         carry = std::max(0.0, dl - now());
@@ -88,7 +86,7 @@ bool runPipeline(const Hypergraph& g, const Topology& topo,
         assign = project(assign, levels[l - 1].toCoarse);
     }
 
-    // ===== S4 最細層：FM 跑到收斂，剩下的時間給低溫 SA =====
+    // ===== S4 原始的圖（第 0 層）：跑 FM 完剩下的時間給低溫 SA =====
     // best：目前最好的合法解；fallback：完全沒有合法解時，違規最少的分配
     std::vector<int> best, fallback = assign;
     long long bestTlc = -1, fallbackViol;
@@ -105,7 +103,7 @@ bool runPipeline(const Hypergraph& g, const Topology& topo,
                                   st.passes, p.tlc(), p.violation(), now());
     }
     if (now() < tEnd) {
-        // 有合法解就從它開始降 TLC；沒有就從違規最少的分配開始（SA 的 λ 會自動調大，逼它修違規）
+        // 有合法解就從它開始降 TLC；沒有就從違規最少的分配開始（SA cost function 中的 λ 會自動調大）
         Partition q(g, topo, bestTlc >= 0 ? best : fallback);
         SAResult r = simulatedAnnealing(q, timer, tEnd, rng, lowTempSA());
         if (r.foundLegal && (bestTlc < 0 || r.bestTlc < bestTlc)) { best = r.best; bestTlc = r.bestTlc; }

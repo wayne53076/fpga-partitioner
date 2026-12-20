@@ -1,8 +1,8 @@
 // pipeline.h — 多層流程：打包 → 最粗層初始解 → 逐層拆包 + FM → 最細層 FM + SA
 //
 // 時間表（tEnd = 總時限）：
-//   S1 打包            實際需要多少就多少
-//   S2 最粗層初始分配   最多 S2_FRAC × tEnd；產生符合容量的分配，可能還有 link / I/O 違規
+//   S1 打包            不限時間
+//   S2 最粗層初始分配   不限時間，產生符合容量的分配，可能還有 link / I/O 違規
 //                      （只有容量放不下時才退到細一層再試）
 //   S3 逐層拆包         S2 結束後剩餘時間的 S3_FRAC；每層預算 ∝ 該層節點數，
 //                      每層跑 FM 到收斂，提早做完的時間順延到下一層
@@ -14,7 +14,6 @@
 #include "timer.h"
 #include "types.h"
 
-constexpr double S2_FRAC = 0.20;
 constexpr double S3_FRAC = 0.30;
 constexpr double SA_START_ACCEPT = 0.05;   // 起點已經不錯，起始溫度要低
 constexpr double SA_TEND_RATIO = 1e-3;
