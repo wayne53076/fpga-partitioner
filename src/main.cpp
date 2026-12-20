@@ -26,25 +26,14 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[read] N=%d K=%d M=%zu  %.2fs\n", g.n, topo.K, g.edges.size(), timer.elapsed());
 
     // 多次呼叫 runPipeline（每次的 rng 狀態不同，起點就不同），保留最好的：合法優先，再比 TLC。
-    // 只有 S1、S2 不能中斷，所以用「看過最長的一次」估計下一次要多久：
-    //   剩餘時間 >= 1.5 倍：照常再跑一次
-    //   剩餘時間介於 1 ~ 1.5 倍：有點冒險，先把目前最好的寫進輸出檔，再跑最後一次
-    //   剩餘時間 < 1 倍：停
+    // 只有 S1、S2 不能中斷，所以用「看過最長的一次」估計下一次要多久，剩餘時間不夠就停。
+    // （估不準而超過 TIME_LIMIT 時，還有預留的 30 秒可以吸收。）
     std::vector<int> best;
     long long bestTlc = -1;              // -1 = 還沒有合法解
     double longestRun = 0;
-    bool lastRun = false;
     for (int run = 0;; ++run) {
         const double t0 = timer.elapsed();
-        if (run > 0) {
-            const double remaining = TIME_LIMIT - t0;
-            if (lastRun || remaining < longestRun) break;
-            if (remaining < 1.5 * longestRun) {
-                if (best.size() == (size_t)g.n) writeOutput(argv[2], best);
-                std::fprintf(stderr, "[save] best=%lld written, one last run  %.2fs\n", bestTlc, timer.elapsed());
-                lastRun = true;
-            }
-        }
+        if (run > 0 && TIME_LIMIT - t0 < longestRun) break;
         std::vector<int> result;
         runPipeline(g, topo, timer, TIME_LIMIT, SA_SECONDS, rng, result, /*verbose=*/run == 0);
         longestRun = std::max(longestRun, timer.elapsed() - t0);

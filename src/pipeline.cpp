@@ -40,56 +40,47 @@ bool runPipeline(const Hypergraph& g, const Topology& topo,
                      lv, levels[lv].g.n, p.tlc(), p.violation(), legal ? " (legal)" : "", now());
     }
 
-    // ===== S3 逐層拆包（第 lv 層 ~ 第 1 層），每層跑 FM =====
+    // ===== S3 逐層拆包（第 lv 層 ~ 第 0 層），每層跑 FM =====
     // 拆包時每個原始節點都留在它包裹的 FPGA 上，所以投影前後 TLC、違規量都完全不變。
     // FM 的成本是 TLC + λ × 違規（λ 很大），所以不合法的起點會先被修；
     // 最後是否合法由 S4 負責（SA 的 λ 會在不合法時自動調大）。
-    const double s3Budget = S3_FRAC * std::max(0.0, tEnd - now());
-    double W = 0;
-    for (int l = lv; l >= 1; --l) W += levels[l].g.n;
-    double carry = 0;
-    for (int l = lv; l >= 1; --l) {
-        const double share = (W > 0 ? s3Budget * levels[l].g.n / W : 0.0) + carry; // 分配每層的時間，node 數越多時間越長
+    // 第 0 層（原始的圖）也在這裡跑 FM，並記錄 best / fallback 給 S4 用：
+    //   best：目前最好的合法解；fallback：完全沒有合法解時，違規最少的分配
+    std::vector<int> best, fallback;
+    long long bestTlc = -1, fallbackViol = -1;
+    // 每層的 FM 跑到自己的停止條件（改進 < 0.1% 或 10 輪）；只有時間到 tEnd 才會被打斷
+    for (int l = lv; l >= 0; --l) {
         const double t0 = now();
-        const double dl = std::min(tEnd, t0 + share);
         long long tlcBefore = 0, violBefore = 0, tlcAfter = 0, violAfter = 0; // for log
         int passes = 0;
         {
             Partition p(levels[l].g, topo, assign); // Partition 只依賴於這一層的 graph、topology、node 所在的 FPGA
             tlcBefore = p.tlc(); violBefore = p.violation();
             tlcAfter = tlcBefore; violAfter = violBefore;
-            if (dl > t0) {
-                FMStats st = fmRefine(p, timer, dl, rng, FMParams{});
+            if (l == 0) {                           // FM 之前的原始圖分配也算一個候選
+                fallback = assign; fallbackViol = p.violation();
+                if (p.legal()) { best = assign; bestTlc = p.tlc(); }
+            }
+            if (t0 < tEnd) {
+                FMStats st = fmRefine(p, timer, tEnd, rng, FMParams{});
                 passes = st.passes;
                 assign = p.assignment();
                 tlcAfter = p.tlc(); violAfter = p.violation();
             }
+            if (l == 0) {                           // FM 之後
+                if (p.legal() && (bestTlc < 0 || p.tlc() < bestTlc)) { best = assign; bestTlc = p.tlc(); }
+                else if (bestTlc < 0 && p.violation() < fallbackViol) { fallback = assign; fallbackViol = p.violation(); }
+            }
         }
-        carry = std::max(0.0, dl - now());
         if (verbose)
             std::fprintf(stderr, "[S3] level %2d n=%7d TLC %lld -> %lld  violation %lld -> %lld  "
-                         "budget %.2fs used %.2fs  passes=%d\n",
+                         "used %.2fs  passes=%d\n",
                          l, levels[l].g.n, tlcBefore, tlcAfter, violBefore, violAfter,
-                         share, now() - t0, passes);
-        assign = project(assign, levels[l - 1].toCoarse);
+                         now() - t0, passes);
+        if (l > 0) assign = project(assign, levels[l - 1].toCoarse);
     }
 
-    // ===== S4 原始的圖（第 0 層）：跑 FM 完剩下的時間給低溫 SA =====
-    // best：目前最好的合法解；fallback：完全沒有合法解時，違規最少的分配
-    std::vector<int> best, fallback = assign;
-    long long bestTlc = -1, fallbackViol;
-    {
-        Partition p(g, topo, assign);
-        fallbackViol = p.violation();
-        if (p.legal()) { best = assign; bestTlc = p.tlc(); }
-        if (verbose) std::fprintf(stderr, "[S4] start TLC=%lld violation=%lld  %.2fs\n",
-                                  p.tlc(), p.violation(), now());
-        FMStats st = fmRefine(p, timer, tEnd, rng, FMParams{});
-        if (p.legal() && (bestTlc < 0 || p.tlc() < bestTlc)) { best = p.assignment(); bestTlc = p.tlc(); }
-        else if (bestTlc < 0 && p.violation() < fallbackViol) { fallback = p.assignment(); fallbackViol = p.violation(); }
-        if (verbose) std::fprintf(stderr, "[S4] FM passes=%d TLC=%lld violation=%lld  %.2fs\n",
-                                  st.passes, p.tlc(), p.violation(), now());
-    }
+    // ===== S4 原始的圖：低溫 SA =====
     if (now() < tEnd) {
         // 有合法解就從它開始降 TLC；沒有就從違規最少的分配開始（SA cost function 中的 λ 會自動調大）
         const double saEnd = std::min(tEnd, now() + saSeconds);   // SA 最多跑 saSeconds 秒
