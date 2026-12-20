@@ -28,7 +28,7 @@ struct FPGA {
 };
 
 struct Topology {
-    int K = 0;
+    int K = 0;                            // FPGA數
     std::vector<FPGA> fpga;
     std::vector<std::vector<int>> cost;   // cost[a][b]，沒有 link 為 -1，cost[a][a] = 0
     std::vector<std::vector<int>> adj;    // adj[a] = 和 a 有 link 的 FPGA（不含 a）

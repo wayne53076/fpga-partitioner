@@ -1,15 +1,29 @@
 // initial.cpp — 在某一層的圖上產生初始分配（pipeline 的 S2 用）
 //
+// 名詞（本檔統一用法）
+//   虛擬拓樸  所有 FPGA 兩兩相連、link 成本都是 1、I/O 沒有上限；容量和真正的拓樸相同。
+//   虛擬 FPGA 分割時用的 FPGA，編號 0..K−1，虛擬 FPGA p 的容量和 FPGA p 相同，
+//             但還沒決定對應到哪顆實體 FPGA（由 mapParts 決定）。
+//             分割時（Builder、descend）說的「FPGA」都是虛擬 FPGA。
+//   切割成本 C  C = Σ（每條超邊 e）w(e) ×（e 的節點分布在幾顆 FPGA − 1）。
+//             在虛擬拓樸上，TLC 就等於 C。LocalSearch 直接算 C（變數 cut）。
+//   違規量 V   V = linkW + ioOver（不含容量，容量為硬限制）。Probe 在實體拓樸上算。
+//             linkW  ：sink 所在 FPGA 和 source 所在 FPGA 沒有 link 時，每個這樣的 sink 算 w
+//             ioOver ：所有 FPGA 的 max(0, IO 用量 − IO 上限) 加總
+//   目標量    分割時每顆虛擬 FPGA 要填到的量 ≈ 總需求 × 它的容量 / 總容量（type 1、type 2 各一個）
+//   gain      區域成長時，節點 u 和目前這顆虛擬 FPGA 裡的節點共用的超邊權重加總（同一條超邊上
+//             每有一個節點在這顆裡就加一次 w）。是 C 會省多少的估計值，不精確。
+//
 // 做法：分割再對應
-// 1. 分割：先假設所有 FPGA 兩兩相連、成本都是 1、I/O 沒有上限（「虛擬拓樸」），
-//    只在容量限制下把節點切成 K 份，並讓被切開的超邊越少越好：
-//      (a) 區域成長：一顆一顆填 FPGA。每顆從一個種子開始，不斷加入和目前區域連最緊的節點，
-//          直到達到依容量比例分配的目標量；填不完的剩餘節點，最後放到容量還夠的地方。
-//      (b) 下降：逐一嘗試把節點搬到鄰居所在的 FPGA，只接受讓切割量變少的搬移。
-// 2. 對應：依各份之間的通訊量，決定每一份放到哪顆真正的 FPGA（排列搜尋），
-//    讓通訊多的兩份落在有 link、成本低的 FPGA 上。
-// 1、2 重複產生候選，找到合法的就停，否則回傳違規最少的。
-// 回傳的分配一定符合容量，但可能還有 link / I/O 違規 —— 交給後面帶懲罰的 FM / SA 修。
+// 1. 分割：在虛擬拓樸上，只在容量限制下把節點分到 K 顆虛擬 FPGA，讓 C 越小越好：
+//      (a) 區域成長：一次處理一顆虛擬 FPGA，從種子開始不斷加入 gain 最大的節點，
+//          區域長不下去就換新的種子，直到這顆達到目標量，再換下一顆。
+//          沒被放進任何一顆的剩餘節點，隨機放到容量還放得下的虛擬 FPGA。
+//      (b) 下降：逐一嘗試把節點搬到鄰居所在的虛擬 FPGA，只接受讓 C 變小的搬移。
+// 2. 對應：依虛擬 FPGA 之間的通訊量，決定每顆虛擬 FPGA 對應到哪顆實體 FPGA（排列搜尋），
+//    讓通訊多的兩顆落在有 link、成本低的 FPGA 上。
+// 1、2 重複產生候選，找到 V = 0 的就停，否則回傳 V 最小的。
+// 回傳的分配一定符合容量，但 V 可能不是 0 —— 交給後面帶懲罰的 FM / SA 修。
 
 #include "initial.h"
 
@@ -40,11 +54,6 @@ void cntAdd(CntList& lst, int f, int d) {
     if (d > 0) lst.push_back({f, d});
 }
 
-bool fits(const std::array<long long, 2>& used, const std::array<int, 2>& res,
-          const std::array<int, 2>& cap) {
-    return used[0] + res[0] <= cap[0] && used[1] + res[1] <= cap[1];
-}
-
 // 區域成長（只考慮容量，給虛擬拓樸上的分割用）
 struct Builder {
     const Hypergraph& g;
@@ -54,7 +63,7 @@ struct Builder {
     std::vector<std::array<long long, 2>> used;  // 每顆 FPGA 已用的容量
 
     using Item = std::pair<double, int>;
-    // gain[u] = node u 和 Owner FPGA 上已放節點的連結強度（只對 Owner FPGA 有意義）
+    // gain[u]：見檔頭定義，只對 gainOwner[u] 這顆虛擬 FPGA 有意義
     std::vector<double> gain;
     std::vector<int> gainOwner;
     std::priority_queue<Item> heap;
@@ -66,14 +75,7 @@ struct Builder {
         used.assign(topo.K, {0, 0});
     }
 
-    bool fitsIn(int v, int f) const { return fits(used[f], g.nodeRes[v], topo.fpga[f].cap); }
-
-    void place(int v, int f) {
-        used[f][0] += g.nodeRes[v][0];
-        used[f][1] += g.nodeRes[v][1];
-        assign[v] = f;
-    }
-
+    // 更新 gain，push 進 heap
     void bump(int u, double w, int f) {
         if (assign[u] >= 0) return;
         if (gainOwner[u] != f) { gainOwner[u] = f; gain[u] = 0; }
@@ -81,13 +83,17 @@ struct Builder {
         heap.push({gain[u], u});
     }
 
-    // 對 u 相連的所有 pin 做 fn(pin, w)（跳過高扇出邊）
+    // u 剛放進 f：u 的每個鄰居（同一條超邊上的其他節點）gain 加上該超邊的 w
+    // sink 數超過 FANOUT_SKIP 的超邊不展開 sink（source 仍會加），
+    // 因為 1. 計算量太大 2. 本來就幾乎一定會被切開
     void forNeighbors(int u, int f) {
+        // u 是 source 的超邊
         for (int e : g.srcOf[u]) {
             const Hyperedge& he = g.edges[e];
             if ((int)he.sinks.size() > FANOUT_SKIP) continue;
             for (int t : he.sinks) bump(t, (double)he.w, f);
         }
+        // u 是 sink 的超邊
         for (int e : g.sinkOf[u]) {
             const Hyperedge& he = g.edges[e];
             bump(he.src, (double)he.w, f);
@@ -101,17 +107,12 @@ struct Builder {
         int best = -1;
         unsigned bestR = 0;
         for (int f = 0; f < topo.K; ++f) {
-            if (!fitsIn(v, f)) continue;
+            if (used[f][0] + g.nodeRes[v][0] > topo.fpga[f].cap[0] ||
+                used[f][1] + g.nodeRes[v][1] > topo.fpga[f].cap[1]) continue;   // 放不下
             unsigned r = rng();
             if (best < 0 || r > bestR) { best = f; bestR = r; }
         }
         return best;
-    }
-
-    // FPGA 是否填的夠滿
-    bool withinTarget(int u, int f, const std::array<long long, 2>& target) const { 
-        return used[f][0] + g.nodeRes[u][0] <= target[0] &&
-            used[f][1] + g.nodeRes[u][1] <= target[1];
     }
 
     // 成功（所有節點都放得下容量）回傳 true
@@ -119,7 +120,7 @@ struct Builder {
         reset();
         const int n = g.n, K = topo.K;
 
-        // 每顆 FPGA 的目標填充量：依容量比例分配總需求
+        // 每顆虛擬 FPGA 的目標量（見檔頭定義）
         std::array<long long, 2> demand{0, 0}, capSum{0, 0};
         for (int v = 0; v < n; ++v) { demand[0] += g.nodeRes[v][0]; demand[1] += g.nodeRes[v][1]; }
         for (int f = 0; f < K; ++f) { capSum[0] += topo.fpga[f].cap[0]; capSum[1] += topo.fpga[f].cap[1]; }
@@ -150,8 +151,7 @@ struct Builder {
             std::array<long long, 2> target;
             for (int t = 0; t < 2; ++t) {
                 long long cap = topo.fpga[f].cap[t];
-                target[t] = capSum[t] == 0 ? 0
-                          : std::min(cap, (demand[t] * cap + capSum[t] - 1) / capSum[t]);
+                target[t] = capSum[t] == 0 ? 0 : std::min(cap, demand[t] * cap  / capSum[t] + 1);
             }
 
             heap = std::priority_queue<Item>();
@@ -159,12 +159,15 @@ struct Builder {
             int seedFails = 0;
             while (used[f][0] < target[0] || used[f][1] < target[1]) { 
                 if (heap.empty()) {
-                    // 找新的種子：還沒放、而且放得進去 FPGA 的節點，優先順序高的先放
+                    // seedPtr 以前的 seed 都放完了，直接從後面開始找
                     while (seedPtr < seeds.size() && assign[seeds[seedPtr]] >= 0) ++seedPtr;
                     int found = -1;
+                    // 找新的種子：還沒放且放進去容量還在目標內，優先順序高的先放
                     for (size_t i = seedPtr; i < seeds.size(); ++i) {
                         int u = seeds[i];
-                        if (assign[u] < 0 && withinTarget(u, f, target)) { found = u; break; }
+                        if (assign[u] < 0 &&
+                            used[f][0] + g.nodeRes[u][0] <= target[0] &&
+                            used[f][1] + g.nodeRes[u][1] <= target[1]) { found = u; break; }
                     }
                     if (found < 0 || ++seedFails > 1000) break;
                     heap.push({0.0, found});
@@ -172,9 +175,13 @@ struct Builder {
                 }
                 auto [gv, u] = heap.top(); heap.pop();
                 if (assign[u] >= 0) continue;
-                if (gainOwner[u] == f && gv < gain[u]) continue;   // 過期的項目
-                if (!withinTarget(u, f, target)) continue; // FPGA 放不下
-                place(u, f);
+                if (gv < gain[u]) continue;   // 過期的項目（u 之後又被加過分，有更新的那筆）
+                if (used[f][0] + g.nodeRes[u][0] > target[0] ||
+                    used[f][1] + g.nodeRes[u][1] > target[1]) continue; // FPGA 放不下
+                // 把 u 放到 f 裡
+                used[f][0] += g.nodeRes[u][0];
+                used[f][1] += g.nodeRes[u][1];
+                assign[u] = f;
                 forNeighbors(u, f);
             }
         }
@@ -184,39 +191,32 @@ struct Builder {
             if (assign[u] >= 0) continue;
             int f = chooseLeftover(u, rng);
             if (f < 0) return false;               // 容量真的放不下
-            place(u, f);
+            used[f][0] += g.nodeRes[u][0];
+            used[f][1] += g.nodeRes[u][1];
+            assign[u] = f;
         }
         return true;
     }
 };
 
-// =============================================================================
-// 局部搜尋：在一個完整的分配上，增量地計算搬移後的 TLC 與違規量變化。
-//   descend()  下降：只接受讓成本變低的搬移。用在分割（虛擬拓樸）上，減少切割量。
-//   violation() 評估候選：違規量 V = Σ(落在「和 source 沒有 link 的 FPGA」上的 sink 數 × w)
-//                                  + Σ max(0, 腳位用量 − 上限)
-// =============================================================================
+// 局部搜尋
+//   descend()   在一個完整的分配上下降 C
+// 只用在虛擬拓樸：只用到 FPGA 數量與容量，不看 link 成本、link 有無、IO。
 struct LocalSearch {
     const Hypergraph& g;
-    const Topology& topo;
+    const Topology& topo;                        // 只用到 FPGA 數量與容量
 
     std::vector<int> assign;
     std::vector<std::array<long long, 2>> used;
-    std::vector<long long> ioUsed;
-    std::vector<CntList> sinkCnt;                // 每條超邊：各 FPGA 上的 sink 數
+    std::vector<CntList> sinkCnt;                // 每條超邊：在各 FPGA 上的 sink 數
 
-    long long tlc = 0, linkW = 0, ioOver = 0;
-
-    std::vector<long long> ioDelta;              // 評估用暫存
-    std::vector<int> touched;
+    long long cut = 0;                           // C（見檔頭定義）
 
     LocalSearch(const Hypergraph& g_, const Topology& t_, const std::vector<int>& a)
         : g(g_), topo(t_), assign(a) {
         const int K = topo.K;
         used.assign(K, {0, 0});
-        ioUsed.assign(K, 0);
         sinkCnt.assign(g.edges.size(), {});
-        ioDelta.assign(K, 0);
         for (int v = 0; v < g.n; ++v) {
             int f = assign[v];
             used[f][0] += g.nodeRes[v][0];
@@ -226,125 +226,81 @@ struct LocalSearch {
         for (int e = 0; e < (int)g.edges.size(); ++e) applyEdge(e, assign[g.edges[e].src], +1);
     }
 
-    long long capOverflow() const {
-        long long c = 0;
-        for (int f = 0; f < topo.K; ++f)
-            for (int t = 0; t < 2; ++t) c += std::max(0LL, used[f][t] - topo.fpga[f].cap[t]);
-        return c;
-    }
-
-    long long over(int f, long long io) const { return std::max(0LL, io - topo.fpga[f].io); }
-    long long violation() const { return linkW + ioOver; }
-
-    void changeIo(int f, long long d) {
-        ioOver -= over(f, ioUsed[f]);
-        ioUsed[f] += d;
-        ioOver += over(f, ioUsed[f]);
-    }
-
-    // 把超邊 e（source 在 srcF）目前的貢獻以 sign 加入 / 移出總量
+    // 把一條超邊對 C 的貢獻加入（sign = +1）或扣除（sign = −1）。
+    // 貢獻 = w ×（有 sink、而且不是 source 那顆的 FPGA 數）
     void applyEdge(int e, int srcF, int sign) {
         const long long w = g.edges[e].w;
-        bool any = false;
-        for (const auto& p : sinkCnt[e]) {
-            int f = p.first;
-            if (f == srcF) continue;
-            any = true;
-            changeIo(f, sign * w);
-            if (topo.reachable(srcF, f)) tlc += sign * w * topo.cost[srcF][f];
-            else linkW += sign * w * p.second;
-        }
-        if (any) changeIo(srcF, sign * w);
+        for (const auto& p : sinkCnt[e])
+            if (p.first != srcF) cut += sign * w;   // sink 和 source 在同一顆 FPGA 的不算
     }
 
-    // 評估用：超邊 e 在「src 在 srcF、sink 計數做 decF−1 / incF+1 調整」下的貢獻，乘上 sign 累加
-    void edgeContrib(int e, int srcF, int decF, int incF, int sign,
-                     long long& dT, long long& dL) {
-        const long long w = g.edges[e].w;
-        bool any = false, incSeen = false;
-        for (const auto& p : sinkCnt[e]) {
-            int f = p.first, c = p.second;
-            if (f == decF) --c;
-            if (f == incF) { ++c; incSeen = true; }
-            if (c <= 0 || f == srcF) continue;
-            any = true;
-            addIo(f, sign * w);
-            if (topo.reachable(srcF, f)) dT += sign * w * topo.cost[srcF][f];
-            else dL += sign * w * c;
-        }
-        if (incF >= 0 && !incSeen && incF != srcF) {
-            any = true;
-            addIo(incF, sign * w);
-            if (topo.reachable(srcF, incF)) dT += sign * w * topo.cost[srcF][incF];
-            else dL += sign * w;
-        }
-        if (any) addIo(srcF, sign * w);
-    }
-
-    void addIo(int f, long long d) {
-        if (ioDelta[f] == 0) touched.push_back(f);
-        ioDelta[f] += d;
-    }
-
-    // 把 v 搬到 b 的 (ΔV, ΔTLC)。不改變狀態。
-    void moveDelta(int v, int b, long long& dV, long long& dT) {
-        const int a = assign[v];
-        long long dL = 0;
-        dT = 0;
+    // 把 v 從 fromF 搬到 toF 的 ΔC（搬之後 − 搬之前），不改變狀態。
+    long long moveDelta(int v, int toF) {
+        const int fromF = assign[v];
+        long long dT = 0;
+        // v 是 source：sink 不動，source 從 fromF 換到 toF
         for (int e : g.srcOf[v]) {
-            edgeContrib(e, a, -1, -1, -1, dT, dL);
-            edgeContrib(e, b, -1, -1, +1, dT, dL);
+            const long long w = g.edges[e].w;
+            for (const auto& p : sinkCnt[e]) {
+                if (p.first == fromF) dT += w;   // fromF 原本有 sink，現在要開始接收
+                if (p.first == toF)   dT -= w;   // toF 原本要接收，現在變成 source 那顆
+            }
         }
+        // v 是 sink：source 不動，一個 sink 從 fromF 移動到 toF
         for (int e : g.sinkOf[v]) {
-            int s = assign[g.edges[e].src];
-            edgeContrib(e, s, -1, -1, -1, dT, dL);
-            edgeContrib(e, s, a, b, +1, dT, dL);
+            const long long w = g.edges[e].w;
+            const int srcF = assign[g.edges[e].src];
+            int cFrom = 0, cTo = 0;                     // fromF、toF 上原本的 sink 數
+            for (const auto& p : sinkCnt[e]) {
+                if (p.first == fromF) cFrom = p.second;
+                if (p.first == toF)   cTo   = p.second;
+            }
+            if (cFrom == 1 && fromF != srcF) dT -= w;   // fromF 不用再接收
+            if (cTo == 0   && toF   != srcF) dT += w;     // toF 開始要接收
         }
-        long long dIo = 0;
-        for (int f : touched) {
-            if (ioDelta[f] != 0) dIo += over(f, ioUsed[f] + ioDelta[f]) - over(f, ioUsed[f]);
-            ioDelta[f] = 0;
-        }
-        touched.clear();
-        dV = dL + dIo;
+        return dT;
     }
 
-    void move(int v, int b) {
-        const int a = assign[v];
-        for (int e : g.srcOf[v]) applyEdge(e, a, -1);
+    void move(int v, int toF) {
+        const int fromF = assign[v];
+        for (int e : g.srcOf[v]) applyEdge(e, fromF, -1);
         for (int e : g.sinkOf[v]) applyEdge(e, assign[g.edges[e].src], -1);
-        for (int e : g.sinkOf[v]) { cntAdd(sinkCnt[e], a, -1); cntAdd(sinkCnt[e], b, +1); }
-        used[a][0] -= g.nodeRes[v][0]; used[a][1] -= g.nodeRes[v][1];
-        used[b][0] += g.nodeRes[v][0]; used[b][1] += g.nodeRes[v][1];
-        assign[v] = b;
-        for (int e : g.srcOf[v]) applyEdge(e, b, +1);
+        for (int e : g.sinkOf[v]) { cntAdd(sinkCnt[e], fromF, -1); cntAdd(sinkCnt[e], toF, +1); }
+        used[fromF][0] -= g.nodeRes[v][0]; used[fromF][1] -= g.nodeRes[v][1];
+        used[toF][0]   += g.nodeRes[v][0]; used[toF][1]   += g.nodeRes[v][1];
+        assign[v] = toF;
+        for (int e : g.srcOf[v]) applyEdge(e, toF, +1);
         for (int e : g.sinkOf[v]) applyEdge(e, assign[g.edges[e].src], +1);
     }
 
-    bool canMove(int v, int b) const {
-        return used[b][0] + g.nodeRes[v][0] <= topo.fpga[b].cap[0] &&
-               used[b][1] + g.nodeRes[v][1] <= topo.fpga[b].cap[1];
-    }
-
-    // 鄰居所在的 FPGA（不含自己所在的）。在少切的目標下，只有搬到這些 FPGA 才可能變好；
+    // 列出節點 v 的鄰居所在、但 v 自己不在的那些 FPGA（不重複），放在 out。
+    // 目標是讓 C 變小時，只有搬到這些 FPGA 才可能變好；
     // 完全沒有對外連線的內部節點會得到空集合，直接跳過。
-    static void addTarget(int f, int a, std::vector<int>& out, std::vector<std::int64_t>& mark, std::int64_t stamp) {
-        if (f != a && mark[f] != stamp) { mark[f] = stamp; out.push_back(f); }
-    }
-
+    // 加入 f 的條件：f 不是 v 現在所在的 fromF，而且這次還沒加過（mark[f] != stamp）
     void neighborTargets(int v, std::vector<int>& out, std::vector<std::int64_t>& mark, std::int64_t& stamp) {
         out.clear();
         ++stamp;
-        const int a = assign[v];
-        for (int e : g.srcOf[v]) for (const auto& p : sinkCnt[e]) addTarget(p.first, a, out, mark, stamp);
+        const int fromF = assign[v];                 // v 現在所在的 FPGA
+        // v 是 source 的超邊：sink 所在的 FPGA
+        for (int e : g.srcOf[v])
+            for (const auto& p : sinkCnt[e]) {
+                int f = p.first;
+                if (f != fromF && mark[f] != stamp) { mark[f] = stamp; out.push_back(f); }
+            }
+        // v 是 sink 的超邊：source 所在的 FPGA，以及其他 sink 所在的 FPGA
         for (int e : g.sinkOf[v]) {
-            addTarget(assign[g.edges[e].src], a, out, mark, stamp);
-            for (const auto& p : sinkCnt[e]) addTarget(p.first, a, out, mark, stamp);
+            int srcF = assign[g.edges[e].src];
+            if (srcF != fromF && mark[srcF] != stamp) { mark[srcF] = stamp; out.push_back(srcF); }
+            for (const auto& p : sinkCnt[e]) {
+                int f = p.first;
+                if (f != fromF && mark[f] != stamp) { mark[f] = stamp; out.push_back(f); }
+            }
         }
     }
 
-    // 下降：只接受 ΔV <= 0 且 ΔTLC < 0 的搬移，逐輪掃過所有節點，直到沒有改進。
-    // 用在分割的虛擬拓樸上（全連接、成本 1）時，就是在最小化「切開的 FPGA 數 × w」。
+    // 下降：每一輪把所有節點（順序打亂）都試一次，最多 maxPasses 輪。
+    // 每個節點試著搬到鄰居所在的 FPGA，不能超過容量；
+    // 只接受讓 C 變小的搬移。
     void descend(std::mt19937& rng, int maxPasses) {
         std::vector<int> order(g.n), cand;
         std::iota(order.begin(), order.end(), 0);
@@ -355,33 +311,82 @@ struct LocalSearch {
             long long gained = 0;
             for (int v : order) {
                 neighborTargets(v, cand, mark, stamp);    // 只看鄰居所在的 FPGA；內部節點會得到空集合
-                int bestB = -1;
-                long long bestDT = 0, bestDV = 0;
-                for (int b : cand) {
-                    if (!canMove(v, b)) continue;
-                    long long dV, dT;
-                    moveDelta(v, b, dV, dT);
-                    if (dV > 0) continue;
-                    if (dV < bestDV || (dV == bestDV && dT < bestDT)) { bestB = b; bestDT = dT; bestDV = dV; }
+                int bestTo = -1;                          // 最好的目的地，-1 = 不搬
+                long long bestDT = 0;                     // 0 = 不搬；只有比不搬更好的才會被記下
+                for (int toF : cand) {                    // toF：要搬去的 FPGA
+                    if (used[toF][0] + g.nodeRes[v][0] > topo.fpga[toF].cap[0] ||
+                        used[toF][1] + g.nodeRes[v][1] > topo.fpga[toF].cap[1]) continue;   // 放不下
+                    long long dT = moveDelta(v, toF);
+                    if (dT < bestDT) { bestTo = toF; bestDT = dT; }
                 }
-                if (bestB >= 0 && (bestDV < 0 || bestDT < 0)) { move(v, bestB); gained -= bestDT; }
+                if (bestTo >= 0) { move(v, bestTo); gained -= bestDT; }
             }
-            if (gained * 1000 <= tlc) break;      // 改進不到 0.1% 就停
+            if (gained * 1000 <= cut) break;      // 改進不到 0.1% 就停
         }
     }
 };
 
-// 把「part → FPGA」做成一個排列，讓通訊多的 part 放在有 link、成本低的 FPGA 對上。
-//   T[p][q] = Σ w，超邊 source 在 part p、且有 sink 在 part q（q ≠ p，每條邊每個 q 算一次）
-//   這個排列的代價 = 缺 link 的 T 總和 × 大權重 + 容量 / I/O 超出 × 大權重 + Σ T × cost
-// 用成對交換的局部搜尋，多次隨機重啟取最好的
+// 評估候選：在一個完整的分配上（實體拓樸），算出違規量 V 和容量超出量。
+//   violation() 回傳 V（用在 initialPartition 評估候選）
+struct Probe {
+    long long linkW = 0, ioOver = 0;             // 見檔頭定義
+    long long capOver = 0;                       // 所有 FPGA 的容量超出量加總
+
+    Probe(const Hypergraph& g, const Topology& topo, const std::vector<int>& assign) {
+        const int K = topo.K;
+        std::vector<std::array<long long, 2>> used(K, {0, 0});
+        std::vector<long long> ioUsed(K, 0);     // FPGA f 用了多少 IO 腳位
+        for (int v = 0; v < g.n; ++v) {
+            used[assign[v]][0] += g.nodeRes[v][0];
+            used[assign[v]][1] += g.nodeRes[v][1];
+        }
+        CntList cnt;                             // 這條超邊：在各 FPGA 上的 sink 數
+        for (const Hyperedge& he : g.edges) {
+            cnt.clear();
+            for (int t : he.sinks) cntAdd(cnt, assign[t], 1);
+            const int srcF = assign[he.src];
+            const long long w = he.w;
+            bool any = false;
+            for (const auto& p : cnt) {
+                int f = p.first;
+                if (f == srcF) continue;         // sink 和 source 在同一顆 FPGA
+                any = true;
+                ioUsed[f] += w;                  // FPGA f 要用 w 個腳位接收
+                if (!topo.reachable(srcF, f)) linkW += w * p.second;   // 兩個 FPGA 沒有 link，更新 linkW
+            }
+            if (any) ioUsed[srcF] += w;          // source 那顆要用 w 個腳位送出
+        }
+        for (int f = 0; f < K; ++f) {
+            ioOver += std::max(0LL, ioUsed[f] - topo.fpga[f].io);
+            for (int t = 0; t < 2; ++t) capOver += std::max(0LL, used[f][t] - topo.fpga[f].cap[t]);
+        }
+    }
+
+    long long capOverflow() const { return capOver; }
+    long long violation() const { return linkW + ioOver; }
+};
+
+// 對應：決定每顆虛擬 FPGA 放到哪顆實體 FPGA（一個排列 π），讓通訊多的兩顆落在有 link、成本低的實體 FPGA 對上。
+//
+// 衡量標準（用到的資料都只看分割結果，和 π 無關）
+//   T[p][q]  虛擬 FPGA p 和 q 之間的通訊量（不分方向，T[p][q] = T[q][p]）：
+//            每條超邊，source 在 p、且有 sink 在 q（q ≠ p）時，T[p][q]、T[q][p] 各加一次 w。
+//            link 是雙向的（cost[a][b] = cost[b][a]），所以只需要兩顆之間的總通訊量。
+//   io[p]    虛擬 FPGA p 的 IO 用量（送出 + 接收）
+//   used[p]  虛擬 FPGA p 的容量用量（type 1、type 2）
+//   代價 total(π) = Σ（p < q，π(p)、π(q) 有 link）T[p][q] × cost[π(p)][π(q)]       ← TLC
+//                + BIG ×（Σ（p < q，沒有 link）T[p][q] + Σ_p IO 超出量）              ← 違規（近似 V）
+//                + HUGE_PEN × Σ_p 容量超出量                                          ← 容量
+//
+// 作法：成對交換的局部搜尋。從 π = 不對應（p → p）開始，試著交換每一對 (p, q)，
+//       代價變低就保留，直到沒有改進；再從 29 個隨機排列重做（K ≤ 2 時只做一次），取代價最低的。
 std::vector<int> mapParts(const Hypergraph& g, const Topology& topo,
                           const std::vector<int>& part, std::mt19937& rng) {
     const int K = topo.K;
     std::vector<std::vector<long long>> T(K, std::vector<long long>(K, 0));
     std::vector<long long> io(K, 0);
-    std::vector<std::array<long long, 2>> use(K, {0, 0});
-    for (int v = 0; v < g.n; ++v) { use[part[v]][0] += g.nodeRes[v][0]; use[part[v]][1] += g.nodeRes[v][1]; }
+    std::vector<std::array<long long, 2>> used(K, {0, 0});
+    for (int v = 0; v < g.n; ++v) { used[part[v]][0] += g.nodeRes[v][0]; used[part[v]][1] += g.nodeRes[v][1]; }
     std::vector<int> mark(K, -1);
     for (int e = 0; e < (int)g.edges.size(); ++e) {
         const Hyperedge& he = g.edges[e];
@@ -392,9 +397,11 @@ std::vector<int> mapParts(const Hypergraph& g, const Topology& topo,
             int q = part[t];
             if (mark[q] == e) continue;
             mark[q] = e;
-            T[p][q] += he.w; io[q] += he.w; any = true;
+            T[p][q] += he.w; T[q][p] += he.w;   // p 和 q 之間的通訊（不分方向）
+            io[q] += he.w;                      // q 要用 w 個腳位接收
+            any = true;
         }
-        if (any) io[p] += he.w;
+        if (any) io[p] += he.w;                 // p 要用 w 個腳位送出
     }
 
     const long long BIG = 1000000;
@@ -404,41 +411,43 @@ std::vector<int> mapParts(const Hypergraph& g, const Topology& topo,
         int K;
         const std::vector<std::vector<long long>>& T;
         const std::vector<long long>& io;
-        const std::vector<std::array<long long, 2>>& use;
+        const std::vector<std::array<long long, 2>>& used;
         long long BIG, HUGE_PEN;
 
-        // part p 放在 FPGA f 本身的代價（容量、I/O）
+        // 虛擬 p 放在實體 f：HUGE_PEN × 容量超出量 + BIG × IO 超出量
         long long selfCost(int p, int f) const {
             long long c = 0;
-            for (int t = 0; t < 2; ++t) c += std::max(0LL, use[p][t] - topo.fpga[f].cap[t]) * HUGE_PEN;
+            for (int t = 0; t < 2; ++t) c += std::max(0LL, used[p][t] - topo.fpga[f].cap[t]) * HUGE_PEN;
             c += std::max(0LL, io[p] - topo.fpga[f].io) * BIG;
             return c;
         }
-        long long pairCost(int f, int h, long long w) const {   // 流量 w 從 FPGA f 到 h
+        // 實體 f 和 h 之間通訊量 w 的代價：有 link → w × cost，沒有 link → w × BIG
+        long long pairCost(int f, int h, long long w) const {
             if (w == 0 || f == h) return 0;
             return topo.reachable(f, h) ? w * topo.cost[f][h] : w * BIG;
         }
-        // pi[p] = FPGA
+        // 排列 π 的總代價（見上方公式）= Σ_p selfCost + Σ（p < q）pairCost
         long long total(const std::vector<int>& pi) const {
             long long c = 0;
             for (int p = 0; p < K; ++p) {
                 c += selfCost(p, pi[p]);
-                for (int q = 0; q < K; ++q) c += pairCost(pi[p], pi[q], T[p][q]);
+                for (int q = p + 1; q < K; ++q) c += pairCost(pi[p], pi[q], T[p][q]);
             }
             return c;
         }
-        // 和 p 或 q 有關的代價（交換前後只有這些會變）
+        // 和 p、q 有關、交換 p、q 後可能改變的代價：
+        // p、q 各自的 selfCost，以及 p、q 和其他每一顆 r 之間的通訊。
+        // p↔q 之間的通訊不算：交換前後走的是同一條 link，不變。
         long long local(const std::vector<int>& pi, int p, int q) const {
             long long c = selfCost(p, pi[p]) + selfCost(q, pi[q]);
             for (int r = 0; r < K; ++r) {
-                c += pairCost(pi[p], pi[r], T[p][r]) + pairCost(pi[r], pi[p], T[r][p]);
-                if (r != p) c += pairCost(pi[q], pi[r], T[q][r]) + pairCost(pi[r], pi[q], T[r][q]);
+                if (r == p || r == q) continue;
+                c += pairCost(pi[p], pi[r], T[p][r]) + pairCost(pi[q], pi[r], T[q][r]);
             }
-            c -= pairCost(pi[p], pi[q], T[p][q]) + pairCost(pi[q], pi[p], T[q][p]);   // 上面重複算了 p<->q
             return c;
         }
     };
-    const Cost cost{topo, K, T, io, use, BIG, HUGE_PEN};
+    const Cost cost{topo, K, T, io, used, BIG, HUGE_PEN};
 
     std::vector<int> best(K);
     std::iota(best.begin(), best.end(), 0);
@@ -466,26 +475,26 @@ std::vector<int> mapParts(const Hypergraph& g, const Topology& topo,
     return best;
 }
 
-// 分割（給虛擬拓樸用：只求少切）
-//   在虛擬拓樸上用區域成長切成 K 份，再用下降減少被切開的超邊。
+// 分割：在虛擬拓樸上用區域成長分到 K 顆虛擬 FPGA，再用下降讓 C 變小。
 //   虛擬拓樸全連接、I/O 無上限，所以這裡只有容量限制。
 bool partitionIgnoringTopology(const Hypergraph& g, const Topology& virt, std::mt19937& rng, std::vector<int>& out) {
     Builder b(g, virt);
+    // 區域成長：讓小超邊的節點盡量在同一顆虛擬 FPGA
     if (!b.build(rng)) return false;              // 容量放不下
     LocalSearch r(g, virt, b.assign);
-    r.descend(rng, 10);                           // 下降：減少切割量
+    r.descend(rng, 10);                           // 下降：讓 C 變小
     out = r.assign;
     return true;
 }
 
 }  // namespace
 
-// 主流程：重複「分割 → 對應」產生候選，找到合法的就停；
-// 否則最多產生 MAX_CANDIDATES 個，回傳違規最少的那個（可能不合法）
+// 主流程：重複「分割 → 對應」產生候選，找到 V = 0 的就停；
+// 否則最多產生 MAX_CANDIDATES 個，回傳 V 最小的那個（可能不合法）
 bool initialPartition(const Hypergraph& g, const Topology& topo, std::mt19937& rng, std::vector<int>& out, bool& legal) {
     const int MAX_CANDIDATES = 8;
 
-    // 虛擬拓樸：全連接、成本 1、I/O 無上限 —— 用來做「不管拓樸、只求少切」的分割
+    // 虛擬拓樸（見檔頭定義）：給分割用
     Topology virt = topo;
     for (int a = 0; a < topo.K; ++a) {
         virt.fpga[a].io = (long long)4e18;
@@ -499,12 +508,12 @@ bool initialPartition(const Hypergraph& g, const Topology& topo, std::mt19937& r
     long long bestViol = -1;
     out.clear();
     for (int c = 0; c < MAX_CANDIDATES; ++c) {
-        std::vector<int> a;
-        if (!partitionIgnoringTopology(g, virt, rng, a)) break;
-        std::vector<int> pi = mapParts(g, topo, a, rng);
+        std::vector<int> assign;
+        if (!partitionIgnoringTopology(g, virt, rng, assign)) break;
+        std::vector<int> pi = mapParts(g, topo, assign, rng);
         std::vector<int> cand(g.n);
-        for (int v = 0; v < g.n; ++v) cand[v] = pi[a[v]];         // 節點 → 份 → FPGA
-        LocalSearch probe(g, topo, cand);                         // 只用來算違規量
+        for (int v = 0; v < g.n; ++v) cand[v] = pi[assign[v]];    // 節點 → FPGA
+        Probe probe(g, topo, cand);                               // 只用來算 V
         if (probe.capOverflow() > 0) continue;                    // 容量不合：丟掉
         if (bestViol < 0 || probe.violation() < bestViol) { bestViol = probe.violation(); out = cand; }
         if (bestViol == 0) break;
