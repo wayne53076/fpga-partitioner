@@ -49,17 +49,18 @@ SAResult simulatedAnnealing(Partition& p, const Timer& timer, double timeLimit,
         for (int b = 0; b < K; ++b) maxCost = std::max<long long>(maxCost, topo.cost[a][b]);
     const double lambdaMin = 2.0 * maxCost;
     double lambda = lambdaMin;
-    auto costOf = [&](const Partition::Delta& d) { return (double)d.tlc + lambda * (double)d.viol(); };
+    // Δcost = cost(x′) − cost(x)：從目前的分配 x，換到鄰居 x′ 之後，cost function 變了多少。
+    auto deltaOf = [&](const Partition::Delta& d) { return (double)d.tlc + lambda * (double)d.viol(); };
 
     // ---- T0：取樣一些移動的「變差量」，取平均或第 t0Quantile 分位數當基準 ref，
-    //      讓基準大小的變差一開始以 startAccept 的機率被接受：exp(−ref / T0) = startAccept ----
+    //      找一個 T0 讓一個常見的小幅度變差，一開始有 startAccept 的機率被接受：exp(−ref / T0) = startAccept ----
     double T0 = 1.0;
     {
-        std::vector<double> ups;
+        std::vector<double> ups; // 變差的 
         for (int i = 0; i < 4000 && ups.size() < 500; ++i) {
             int v, b; Partition::Delta d;
             if (!proposeMove(p, rng, buf, v, b, d)) continue;
-            double c = costOf(d);
+            double c = deltaOf(d);
             if (c > 0) ups.push_back(c);
         }
         double ref = 1.0;
@@ -85,7 +86,7 @@ SAResult simulatedAnnealing(Partition& p, const Timer& timer, double timeLimit,
             double now = timer.elapsed();
             if (now >= timeLimit) break;
             double prog = (now - tStart) / span;
-            T = T0 * std::pow(Tend / T0, prog);
+            T = T0 * std::pow(Tend / T0, prog); // 每 1k 次下降一次溫度
 
             // 每 ~16k 次調整一次 λ
             if ((it & 16383) == 0 && it > 0) {
@@ -103,7 +104,7 @@ SAResult simulatedAnnealing(Partition& p, const Timer& timer, double timeLimit,
 
         int v, b; Partition::Delta d;
         if (!proposeMove(p, rng, buf, v, b, d)) continue;
-        double c = costOf(d);
+        double c = deltaOf(d);
         if (c <= 0 || U(rng) < std::exp(-c / T)) p.move(v, b);
         res.iters = it;
     }
