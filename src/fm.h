@@ -31,7 +31,7 @@ struct FMStats {
     bool timedOut = false;
 };
 
-// 跑多輪 FM，直到收斂或 timer.elapsed() >= deadline。結束時 p 處於最後一輪的最佳狀態。
+// 跑多輪 FM，直到某一輪改進 < minImprove、跑滿 maxPasses 輪，或 timer.elapsed() >= deadline。結束時 p 處於最後一輪的最佳狀態。
 FMStats fmRefine(Partition& p, const Timer& timer, double deadline,
                  std::mt19937& rng, const FMParams& prm);
 

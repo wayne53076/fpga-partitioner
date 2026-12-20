@@ -9,21 +9,9 @@
 #include "partition.h"
 #include "refine.h"
 
-namespace {
-
-SAParams lowTempSA() {
-    SAParams prm;
-    prm.startAccept = SA_START_ACCEPT;
-    prm.Tend_ratio = SA_TEND_RATIO;
-    prm.t0Quantile = SA_T0_QUANTILE;
-    return prm;
-}
-
-}  // namespace
-
 bool runPipeline(const Hypergraph& g, const Topology& topo,
-                 const Timer& timer, double tEnd, std::mt19937& rng,
-                 std::vector<int>& out, bool verbose) {
+                 const Timer& timer, double tEnd, double saSeconds, std::mt19937& rng,
+                 std::vector<int>& out, bool verbose){
     auto now = [&]() { return timer.elapsed(); };
 
     // ===== S1 打包 =====
@@ -55,7 +43,7 @@ bool runPipeline(const Hypergraph& g, const Topology& topo,
     // ===== S3 逐層拆包（第 lv 層 ~ 第 1 層），每層跑 FM =====
     // 拆包時每個原始節點都留在它包裹的 FPGA 上，所以投影前後 TLC、違規量都完全不變。
     // FM 的成本是 TLC + λ × 違規（λ 很大），所以不合法的起點會先被修；
-    // 只要違規量沒有變多，就採用 FM 的結果（起點合法時，等於要求結果也合法）。
+    // 最後是否合法由 S4 負責（SA 的 λ 會在不合法時自動調大）。
     const double s3Budget = S3_FRAC * std::max(0.0, tEnd - now());
     double W = 0;
     for (int l = lv; l >= 1; --l) W += levels[l].g.n;
@@ -104,8 +92,9 @@ bool runPipeline(const Hypergraph& g, const Topology& topo,
     }
     if (now() < tEnd) {
         // 有合法解就從它開始降 TLC；沒有就從違規最少的分配開始（SA cost function 中的 λ 會自動調大）
+        const double saEnd = std::min(tEnd, now() + saSeconds);   // SA 最多跑 saSeconds 秒
         Partition q(g, topo, bestTlc >= 0 ? best : fallback);
-        SAResult r = simulatedAnnealing(q, timer, tEnd, rng, lowTempSA());
+        SAResult r = simulatedAnnealing(q, timer, saEnd, rng, SAParams{});
         if (r.foundLegal && (bestTlc < 0 || r.bestTlc < bestTlc)) { best = r.best; bestTlc = r.bestTlc; }
         if (verbose) std::fprintf(stderr, "[S4] SA iters=%lld best=%lld  %.2fs\n", r.iters, bestTlc, now());
     }

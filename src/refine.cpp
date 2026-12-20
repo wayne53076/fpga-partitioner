@@ -1,10 +1,8 @@
-// refine.cpp — 模擬退火
-//
-// 目標函數：cost = TLC + λ × (linkViol + ioOver)
-//   - 容量是硬限制：只做容量允許的搬移 / 交換。
-//   - λ 會自動調整：不合法時變大（逼它修違規），合法時慢慢變小（讓它有空間降 TLC）。
-// 溫度依「經過的時間比例」指數下降：T = T0 × (Tend/T0)^progress，
-// 所以不管測資大小或機器快慢，都會剛好在時限內從高溫降到低溫。
+// refine.cpp — 模擬退火（四個要素的說明見 refine.h）
+//   解空間：符合容量的分配（link、IO 可暫時違反）
+//   鄰域：  把一個節點搬到它的鄰居所在的 FPGA
+//   成本：  TLC + λ × (linkViol + ioOver)，λ 依合法與否自動調整
+//   排程：  T0 由取樣的變差量決定，依時間比例指數降溫，記錄看過的最佳合法解
 #include "refine.h"
 
 #include <algorithm>
@@ -12,42 +10,16 @@
 
 namespace {
 
-// 挑一個目標 FPGA：大多從鄰居所在的 FPGA 挑，偶爾完全隨機
-int pickTarget(Partition& p, int v, int K, std::mt19937& rng, double nbrProb,
-               std::vector<int>& buf) {
-    std::uniform_real_distribution<double> U(0.0, 1.0);
-    if (U(rng) < nbrProb) {
-        p.neighborTargets(v, buf);
-        if (!buf.empty()) return buf[rng() % buf.size()];
-    }
-    if (K <= 1) return -1;
-    int b = (int)(rng() % (K - 1));
-    if (b >= p.part(v)) ++b;            // 跳過自己所在的 FPGA
-    return b;
-}
-
-// 一次嘗試：挑節點 v、目標 b；放得下就評估搬移，放不下就（機率性地）評估交換。
-// 回傳是否找到可評估的動作；有的話 d、swapWith 填好（swapWith = -1 表示單純搬移）。
-bool proposeMove(Partition& p, int K, std::mt19937& rng, const SAParams& prm,
-                 std::vector<int>& buf, int& v, int& b, int& swapWith, Partition::Delta& d) {
-    std::uniform_real_distribution<double> U(0.0, 1.0);
-    const Hypergraph& g = p.graph();
-    v = (int)(rng() % g.n);
-    if (g.srcOf[v].empty() && g.sinkOf[v].empty()) return false;   // 孤立節點：搬了也沒差
-    b = pickTarget(p, v, K, rng, prm.nbrProb, buf);
-    if (b < 0) return false;
-    if (p.canMove(v, b)) {
-        swapWith = -1;
-        d = p.moveDelta(v, b);
-        return true;
-    }
-    if (U(rng) >= prm.swapProb) return false;
-    const auto& mem = p.members(b);
-    if (mem.empty()) return false;
-    int u = mem[rng() % mem.size()];
-    if (!p.canSwap(v, u)) return false;
-    swapWith = u;
-    d = p.swapDelta(v, u);
+// 一次嘗試：隨機挑 v，從 v 的鄰居所在的 FPGA 隨機挑目標 b，算出搬過去的 delta。
+// v 是內部節點（沒有這種 FPGA），或 b 放不下 v，就回傳 false（這一步跳過）。
+bool proposeMove(Partition& p, std::mt19937& rng, std::vector<int>& buf,
+                 int& v, int& b, Partition::Delta& d) {
+    v = (int)(rng() % p.numNodes());
+    p.neighborTargets(v, buf);
+    if (buf.empty()) return false;                 // 內部節點：搬去哪裡都只會變差
+    b = buf[rng() % buf.size()];
+    if (!p.canMove(v, b)) return false;            // 放不下
+    d = p.moveDelta(v, b);
     return true;
 }
 
@@ -85,8 +57,8 @@ SAResult simulatedAnnealing(Partition& p, const Timer& timer, double timeLimit,
     {
         std::vector<double> ups;
         for (int i = 0; i < 4000 && ups.size() < 500; ++i) {
-            int v, b, u; Partition::Delta d;
-            if (!proposeMove(p, K, rng, prm, buf, v, b, u, d)) continue;
+            int v, b; Partition::Delta d;
+            if (!proposeMove(p, rng, buf, v, b, d)) continue;
             double c = costOf(d);
             if (c > 0) ups.push_back(c);
         }
@@ -96,9 +68,6 @@ SAResult simulatedAnnealing(Partition& p, const Timer& timer, double timeLimit,
                 size_t k = (size_t)(prm.t0Quantile * (ups.size() - 1));
                 std::nth_element(ups.begin(), ups.begin() + k, ups.end());
                 ref = ups[k];
-            } else {
-                double sum = 0; for (double c : ups) sum += c;
-                ref = sum / ups.size();
             }
         }
         T0 = ref / -std::log(prm.startAccept);
@@ -132,13 +101,10 @@ SAResult simulatedAnnealing(Partition& p, const Timer& timer, double timeLimit,
             }
         }
 
-        int v, b, u; Partition::Delta d;
-        if (!proposeMove(p, K, rng, prm, buf, v, b, u, d)) continue;
+        int v, b; Partition::Delta d;
+        if (!proposeMove(p, rng, buf, v, b, d)) continue;
         double c = costOf(d);
-        if (c <= 0 || U(rng) < std::exp(-c / T)) {
-            if (u < 0) p.move(v, b);
-            else p.swap(v, u);
-        }
+        if (c <= 0 || U(rng) < std::exp(-c / T)) p.move(v, b);
         res.iters = it;
     }
     saveIfBest();

@@ -1,5 +1,5 @@
 // partition.cpp — 增量維護的分配狀態（FM / SA 共用，用在實體拓樸）
-//   記錄 TLC、link 違規量 linkViol、IO 超出量 ioOver，並增量計算搬移 / 交換一個節點後的變化。
+//   記錄 TLC、link 違規量 linkViol、IO 超出量 ioOver，並增量計算搬移一個節點後的變化。
 #include "partition.h"
 
 #include <algorithm>
@@ -10,8 +10,6 @@ Partition::Partition(const Hypergraph& g, const Topology& topo, const std::vecto
     used_.assign(K, {0, 0});
     ioUsed_.assign(K, 0);
     sinkCnt_.assign(g.edges.size(), {});
-    members_.assign(K, {});
-    posInFpga_.assign(g.n, -1);
     ioDelta_.assign(K, 0);
     mark_.assign(K, -1);
     if ((long long)g.edges.size() * K <= DENSE_LIMIT)
@@ -21,8 +19,6 @@ Partition::Partition(const Hypergraph& g, const Topology& topo, const std::vecto
         int f = assign_[v];
         used_[f][0] += g.nodeRes[v][0];
         used_[f][1] += g.nodeRes[v][1];
-        posInFpga_[v] = (int)members_[f].size();
-        members_[f].push_back(v);
         for (int e : g.sinkOf[v]) cntAddE(e, f, 1);
     }
     for (int e = 0; e < (int)g.edges.size(); ++e) applyEdge(e, assign_[g.edges[e].src], +1);
@@ -184,7 +180,7 @@ Partition::Delta Partition::moveDelta(int v, int toF) {
 }
 
 // 把 v 從 fromF 搬到 toF，不檢查任何限制。
-// 更新 TLC、linkViol、ioOver、成員清單、sink 計數、每顆 FPGA 的 IO 用量和容量
+// 更新 TLC、linkViol、ioOver、sink 計數、每顆 FPGA 的 IO 用量和容量
 void Partition::move(int v, int toF) {
     const int fromF = assign_[v];
     if (fromF == toF) return;
@@ -194,46 +190,10 @@ void Partition::move(int v, int toF) {
     for (int e : g_.sinkOf[v]) { cntAddE(e, fromF, -1); cntAddE(e, toF, +1); }
     used_[fromF][0] -= g_.nodeRes[v][0]; used_[fromF][1] -= g_.nodeRes[v][1];
     used_[toF][0] += g_.nodeRes[v][0]; used_[toF][1] += g_.nodeRes[v][1];
-    int p = posInFpga_[v], last = members_[fromF].back();
-    members_[fromF][p] = last; posInFpga_[last] = p; members_[fromF].pop_back();
-    posInFpga_[v] = (int)members_[toF].size(); members_[toF].push_back(v);
     assign_[v] = toF;
 
     for (int e : g_.srcOf[v]) applyEdge(e, toF, +1);
     for (int e : g_.sinkOf[v]) applyEdge(e, assign_[g_.edges[e].src], +1);
-}
-
-// ---------------------------------------------------------------------------
-// 交換
-// ---------------------------------------------------------------------------
-// 檢查交換 u、v（uF、vF 分別是 u、v 目前所在的 FPGA）之後，兩顆的容量都放得下嗎（只檢查容量）
-bool Partition::canSwap(int u, int v) const {
-    int uF = assign_[u], vF = assign_[v];
-    if (uF == vF) return false;
-    for (int t = 0; t < 2; ++t) {
-        if (used_[uF][t] - g_.nodeRes[u][t] + g_.nodeRes[v][t] > topo_.fpga[uF].cap[t]) return false;
-        if (used_[vF][t] - g_.nodeRes[v][t] + g_.nodeRes[u][t] > topo_.fpga[vF].cap[t]) return false;
-    }
-    return true;
-}
-
-// 計算交換 u、v 的 (ΔTLC, ΔlinkViol, ΔioOver)：u 原本在 uF、v 在 vF，算 u 搬到 vf、v 搬到 uf 的變化量。不改變狀態。
-Partition::Delta Partition::swapDelta(int u, int v) {
-    const int uF = assign_[u], vF = assign_[v];
-    Delta d1 = moveDelta(u, vF);    // 算 u 搬去 vF 的變化
-    move(u, vF);                    // 真的把 u 搬去 vF
-    Delta d2 = moveDelta(v, uF);    // 在 u 已經搬去 vF 的狀態下，算 v 搬到 uF 的變化
-    move(u, uF);                    // 把 u 搬回 uF，恢復原狀
-    Delta d;
-    d.tlc = d1.tlc + d2.tlc; d.link = d1.link + d2.link; d.io = d1.io + d2.io;
-    return d;
-}
-
-// 交換 u、v：u 搬到 vF，v 搬到 uF
-void Partition::swap(int u, int v) {
-    const int uF = assign_[u], vF = assign_[v];
-    move(u, vF);
-    move(v, uF);
 }
 
 // 列出節點 v 的鄰居所在、但 v 自己不在的那些 FPGA（不重複），放在 out。

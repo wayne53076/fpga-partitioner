@@ -5,7 +5,7 @@
 #include <numeric>
 
 namespace {
-// 計算連結強度時，pin 數超過這個值的超邊跳過（高扇出邊對「誰該和誰合併」沒有指引作用）
+// 計算連結強度時，sink 數超過這個值的超邊跳過（當這個邊 fanout 數太高時，沒有辦法提供好的資訊還會浪費時間）
 constexpr int MATCH_FANOUT_SKIP = 64;
 }  // namespace
 
