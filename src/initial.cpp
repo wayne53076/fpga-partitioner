@@ -1,28 +1,31 @@
-// initial.cpp — 在某一層的圖上產生初始分配（pipeline 的 S2 用）
+// initial.cpp — 在某一層的圖上產生初始分配（pipeline 的 Stage 2 用）
 //
-// 名詞（本檔統一用法）
-//   虛擬拓樸  所有 FPGA 兩兩相連、link 成本都是 1、I/O 沒有上限；容量和真正的拓樸相同。
-//   虛擬 FPGA 分割時用的 FPGA，編號 0..K−1，虛擬 FPGA p 的容量和 FPGA p 相同，
-//             但還沒決定對應到哪顆實體 FPGA（由 mapParts 決定）。
-//             分割時（Builder、descend）說的「FPGA」都是虛擬 FPGA。
-//   切割成本 C  C = Σ（每條超邊 e）w(e) ×（e 的節點分布在幾顆 FPGA − 1）。
+// 名詞（和報告一致）
+//   虛擬拓樸  所有 FPGA 兩兩相連、link 成本都是 1、I/O 沒有上限；容量和實際的拓樸相同。
+//   block     partition 分出來的 K 組節點，編號 0..K−1。block p 的容量和 FPGA p 相同，
+//             但還沒決定放到哪顆 FPGA（由 mapParts 決定）。
+//             partition 時（Builder、descend）程式裡說的「FPGA」都是 block。
+//   切割成本 C  C = Σ（每條超邊 e）w(e) ×（e 的節點分布在幾個 block − 1）。
 //             在虛擬拓樸上，TLC 就等於 C。LocalSearch 直接算 C（變數 cut）。
-//   違規量 V   V = linkViol + ioOver（不含容量，容量為硬限制）。Probe 在實體拓樸上算。
+//   違規量 V   V = linkViol + ioOver（不含容量，容量為硬限制）。Probe 在實際的拓樸上算。
 //              linkViol = Σ（每個 sink）w，只算「所在 FPGA 和 source 所在 FPGA 沒有 link」的 sink
 //              （以 sink 數計：超邊的 sink 一個一個搬走時，違規量才會逐步下降）
 //              ioOver   = Σ（每顆 FPGA）max(0, IO 用量 − IO 上限)
-//   目標量    分割時每顆虛擬 FPGA 要填到的量 ≈ 總需求 × 它的容量 / 總容量（type 1、type 2 各一個）
-//   gain      區域成長時，節點 u 和目前這顆虛擬 FPGA 裡的節點共用的超邊權重加總（同一條超邊上
-//             每有一個節點在這顆裡就加一次 w）。是 C 會省多少的估計值，不精確。
+//   目標量    partition 時每個 block 要填到的量 ≈ 總需求 × 它的容量 / 總容量（type 1、type 2 各一個）
+//   起點順序  一開始就算好、之後不變的節點順序（大小優先，再看連接的超邊數，乘上 ±15% 的擾動），
+//             決定一個 block 從哪個節點開始填。
+//   gain      填 block 時，節點 u 和目前這個 block 裡的節點共用的超邊權重加總（同一條超邊上
+//             每有一個節點在這個 block 裡就加一次 w）。是 C 會省多少的估計值，不精確。
 //
-// 做法：分割再對應
-// 1. 分割：在虛擬拓樸上，只在容量限制下把節點分到 K 顆虛擬 FPGA，讓 C 越小越好：
-//      (a) 區域成長：一次處理一顆虛擬 FPGA，從種子開始不斷加入 gain 最大的節點，
-//          區域長不下去就換新的種子，直到這顆達到目標量，再換下一顆。
-//          沒被放進任何一顆的剩餘節點，隨機放到容量還放得下的虛擬 FPGA。
-//      (b) 下降：逐一嘗試把節點搬到鄰居所在的虛擬 FPGA，只接受讓 C 變小的搬移。
-// 2. 對應：依虛擬 FPGA 之間的通訊量，決定每顆虛擬 FPGA 對應到哪顆實體 FPGA（排列搜尋），
-//    讓通訊多的兩顆落在有 link、成本低的 FPGA 上。
+// 做法：partition 再 mapping
+// 1. partition：在虛擬拓樸上，只在容量限制下把節點分到 K 個 block，讓 C 越小越好：
+//      (a) 第一步，依序填滿每個 block：一次處理一個 block，先放入起點順序最前面的節點，
+//          之後不斷加入 gain 最大的節點；沒有可以加的鄰居，就再放入起點順序中的下一個節點，
+//          直到這個 block 達到目標量，再換下一個。
+//          沒被放進任何 block 的剩餘節點，隨機放到容量還放得下的 block。
+//      (b) 第二步，hill climbing：逐一嘗試把節點搬到鄰居所在的 block，只接受讓 C 變小的搬移。
+// 2. mapping：依 block 之間的通訊量 T[p][q]，決定每個 block 放到哪顆 FPGA（排列搜尋），
+//    讓通訊多的兩個 block 落在有 link、成本低的 FPGA 上。
 // 1、2 重複產生候選，找到 V = 0 的就停，否則回傳 V 最小的。
 // 回傳的分配一定符合容量，但 V 可能不是 0 —— 交給後面帶懲罰的 FM / SA 修。
 
@@ -38,7 +41,7 @@
 
 namespace {
 
-// 區域成長展開鄰居時，sink 超過這個數量的超邊就跳過（高扇出訊號展開太慢，也沒什麼指引作用）
+// 填 block 時更新 gain，sink 超過這個數量的高 fanout 超邊就跳過（展開太慢，也幾乎不提供資訊）
 constexpr int FANOUT_SKIP = 200;
 
 // 稀疏計數表：(fpga, count)，只存 count > 0 的
@@ -55,7 +58,7 @@ void cntAdd(CntList& lst, int f, int d) {
     if (d > 0) lst.push_back({f, d});
 }
 
-// 區域成長（只考慮容量，給虛擬拓樸上的分割用）
+// partition 第一步：依序填滿每個 block（只考慮容量，在虛擬拓樸上）
 struct Builder {
     const Hypergraph& g;
     const Topology& topo;                        // 只用到 FPGA 數量與容量
@@ -64,7 +67,7 @@ struct Builder {
     std::vector<std::array<long long, 2>> used;  // 每顆 FPGA 已用的容量
 
     using Item = std::pair<double, int>;
-    // gain[u]：見檔頭定義，只對 gainOwner[u] 這顆虛擬 FPGA 有意義
+    // gain[u]：見檔頭定義，只對 gainOwner[u] 這個 block 有意義
     std::vector<double> gain;
     std::vector<int> gainOwner;
     std::priority_queue<Item> heap;
@@ -121,13 +124,13 @@ struct Builder {
         reset();
         const int n = g.n, K = topo.K;
 
-        // 每顆虛擬 FPGA 的目標量（見檔頭定義）
+        // 每個 block 的目標量（見檔頭定義）
         std::array<long long, 2> demand{0, 0}, capSum{0, 0};
         for (int v = 0; v < n; ++v) { demand[0] += g.nodeRes[v][0]; demand[1] += g.nodeRes[v][1]; }
         for (int f = 0; f < K; ++f) { capSum[0] += topo.fpga[f].cap[0]; capSum[1] += topo.fpga[f].cap[1]; }
         if (demand[0] > capSum[0] || demand[1] > capSum[1]) return false;
 
-        // 決定 node 填入 FPGA 的優先順序
+        // 起點順序（見檔頭定義）：決定 block 從哪個節點開始填
         std::uniform_real_distribution<double> noise(0.85, 1.15);
         std::vector<double> key(n);
         for (int v = 0; v < n; ++v) {
@@ -143,7 +146,7 @@ struct Builder {
         gain.assign(n, 0.0);
         gainOwner.assign(n, -1);
 
-        // 隨機填進 FPGA （這一步不考慮拓樸）
+        // 依隨機順序填每個 block（這一步不考慮拓樸）
         std::vector<int> order(K);
         std::iota(order.begin(), order.end(), 0);
         std::shuffle(order.begin(), order.end(), rng);
@@ -160,10 +163,10 @@ struct Builder {
             int seedFails = 0;
             while (used[f][0] < target[0] || used[f][1] < target[1]) { 
                 if (heap.empty()) {
-                    // seedPtr 以前的 seed 都放完了，直接從後面開始找
+                    // seedPtr 之前的節點都放完了，直接從後面開始找
                     while (seedPtr < seeds.size() && assign[seeds[seedPtr]] >= 0) ++seedPtr;
                     int found = -1;
-                    // 找新的種子：還沒放且放進去容量還在目標內，優先順序高的先放
+                    // 沒有可以加的鄰居：放入起點順序中下一個還沒放、放進去還在目標量內的節點
                     for (size_t i = seedPtr; i < seeds.size(); ++i) {
                         int u = seeds[i];
                         if (assign[u] < 0 &&
@@ -187,7 +190,7 @@ struct Builder {
             }
         }
 
-        // 剩下的節點：依種子順序逐一放
+        // 剩下的節點：依起點順序逐一放
         for (int u : seeds) {
             if (assign[u] >= 0) continue;
             int f = chooseLeftover(u, rng);
@@ -200,8 +203,8 @@ struct Builder {
     }
 };
 
-// 局部搜尋
-//   descend()   在一個完整的分配上下降 C
+// partition 第二步：hill climbing
+//   descend()   在一個完整的分配上降低 C
 // 只用在虛擬拓樸：只用到 FPGA 數量與容量，不看 link 成本、link 有無、IO。
 struct LocalSearch {
     const Hypergraph& g;
@@ -277,7 +280,7 @@ struct LocalSearch {
 
     // 列出節點 v 的鄰居所在、但 v 自己不在的那些 FPGA（不重複），放在 out。
     // 目標是讓 C 變小時，只有搬到這些 FPGA 才可能變好；
-    // 完全沒有對外連線的內部節點會得到空集合，直接跳過。
+    // 沒有鄰居 block 的節點會得到空集合，直接跳過。
     // 加入 f 的條件：f 不是 v 現在所在的 fromF，而且這次還沒加過（mark[f] != stamp）
     void neighborTargets(int v, std::vector<int>& out, std::vector<std::int64_t>& mark, std::int64_t& stamp) {
         out.clear();
@@ -300,7 +303,7 @@ struct LocalSearch {
         }
     }
 
-    // 下降：每一輪把所有節點（順序打亂）都試一次，最多 maxPasses 輪。
+    // hill climbing：每一輪把所有節點（順序打亂）都試一次，最多 maxPasses 輪。
     // 每個節點試著搬到鄰居所在的 FPGA，不能超過容量；
     // 只接受讓 C 變小的搬移。
     void descend(std::mt19937& rng, int maxPasses) {
@@ -312,7 +315,7 @@ struct LocalSearch {
             std::shuffle(order.begin(), order.end(), rng);
             long long gained = 0;
             for (int v : order) {
-                neighborTargets(v, cand, mark, stamp);    // 只看鄰居所在的 FPGA；內部節點會得到空集合
+                neighborTargets(v, cand, mark, stamp);    // 只看鄰居所在的 block；沒有鄰居 block 的節點會得到空集合
                 int bestTo = -1;                          // 最好的目的地，-1 = 不搬
                 long long bestDT = 0;                     // 0 = 不搬；只有比不搬更好的才會被記下
                 for (int toF : cand) {                    // toF：要搬去的 FPGA
@@ -328,7 +331,7 @@ struct LocalSearch {
     }
 };
 
-// 評估候選：在一個完整的分配上（實體拓樸），算出違規量 V 和容量超出量。
+// 評估候選：在一個完整的分配上（實際的拓樸），算出違規量 V 和容量超出量。
 //   violation() 回傳 V（用在 initialPartition 評估候選）
 struct Probe {
     long long linkViol = 0, ioOver = 0;          // 見檔頭定義
@@ -368,19 +371,19 @@ struct Probe {
     long long violation() const { return linkViol + ioOver; }
 };
 
-// 對應：決定每顆虛擬 FPGA 放到哪顆實體 FPGA（一個排列 π），讓通訊多的兩顆落在有 link、成本低的實體 FPGA 對上。
+// mapping：決定每個 block 放到哪顆 FPGA（一個排列 π），讓通訊多的兩個 block 落在有 link、成本低的 FPGA 上。
 //
-// 衡量標準（用到的資料都只看分割結果，和 π 無關）
-//   T[p][q]  虛擬 FPGA p 和 q 之間的通訊量（不分方向，T[p][q] = T[q][p]）：
+// 衡量標準（用到的資料都只看 partition 的結果，和 π 無關）
+//   T[p][q]  block p 和 q 之間的通訊量（不分方向，T[p][q] = T[q][p]）：
 //            每條超邊，source 在 p、且有 sink 在 q（q ≠ p）時，T[p][q]、T[q][p] 各加一次 w。
 //            link 是雙向的（cost[a][b] = cost[b][a]），所以只需要兩顆之間的總通訊量。
-//   io[p]    虛擬 FPGA p 的 IO 用量（送出 + 接收）
-//   used[p]  虛擬 FPGA p 的容量用量（type 1、type 2）
-//   代價 total(π) = Σ（p < q，π(p)、π(q) 有 link）T[p][q] × cost[π(p)][π(q)]       ← TLC
+//   io[p]    block p 的 IO 用量（送出 + 接收）
+//   used[p]  block p 的容量用量（type 1、type 2）
+//   cost function g(π) = total(π) = Σ（p < q，π(p)、π(q) 有 link）T[p][q] × cost[π(p)][π(q)]       ← TLC
 //                + BIG ×（Σ（p < q，沒有 link）T[p][q] + Σ_p IO 超出量）              ← 違規（近似 V）
 //                + HUGE_PEN × Σ_p 容量超出量                                          ← 容量
 //
-// 作法：成對交換的局部搜尋。從 π = 不對應（p → p）開始，試著交換每一對 (p, q)，
+// 作法：成對交換的局部搜尋。從 π = 恆等（block p → FPGA p）開始，試著交換每一對 (p, q)，
 //       代價變低就保留，直到沒有改進；再從 29 個隨機排列重做（K ≤ 2 時只做一次），取代價最低的。
 std::vector<int> mapParts(const Hypergraph& g, const Topology& topo,
                           const std::vector<int>& part, std::mt19937& rng) {
@@ -416,14 +419,14 @@ std::vector<int> mapParts(const Hypergraph& g, const Topology& topo,
         const std::vector<std::array<long long, 2>>& used;
         long long BIG, HUGE_PEN;
 
-        // 虛擬 p 放在實體 f：HUGE_PEN × 容量超出量 + BIG × IO 超出量
+        // block p 放在 FPGA f：HUGE_PEN × 容量超出量 + BIG × IO 超出量
         long long selfCost(int p, int f) const {
             long long c = 0;
             for (int t = 0; t < 2; ++t) c += std::max(0LL, used[p][t] - topo.fpga[f].cap[t]) * HUGE_PEN;
             c += std::max(0LL, io[p] - topo.fpga[f].io) * BIG;
             return c;
         }
-        // 實體 f 和 h 之間通訊量 w 的代價：有 link → w × cost，沒有 link → w × BIG
+        // FPGA f 和 h 之間通訊量 w 的代價：有 link → w × cost，沒有 link → w × BIG
         long long pairCost(int f, int h, long long w) const {
             if (w == 0 || f == h) return 0;
             return topo.reachable(f, h) ? w * topo.cost[f][h] : w * BIG;
@@ -477,26 +480,26 @@ std::vector<int> mapParts(const Hypergraph& g, const Topology& topo,
     return best;
 }
 
-// 分割：在虛擬拓樸上用區域成長分到 K 顆虛擬 FPGA，再用下降讓 C 變小。
+// partition：在虛擬拓樸上用第一步分到 K 個 block，再用第二步 hill climbing 讓 C 變小。
 //   虛擬拓樸全連接、I/O 無上限，所以這裡只有容量限制。
 bool partitionIgnoringTopology(const Hypergraph& g, const Topology& virt, std::mt19937& rng, std::vector<int>& out) {
     Builder b(g, virt);
-    // 區域成長：讓小超邊的節點盡量在同一顆虛擬 FPGA
+    // 第一步：依序填滿每個 block
     if (!b.build(rng)) return false;              // 容量放不下
     LocalSearch r(g, virt, b.assign);
-    r.descend(rng, 10);                           // 下降：讓 C 變小
+    r.descend(rng, 10);                           // 第二步：hill climbing 讓 C 變小
     out = r.assign;
     return true;
 }
 
 }  // namespace
 
-// 主流程：重複「分割 → 對應」產生候選，找到 V = 0 的就停；
+// 主流程：重複「partition → mapping」產生候選，找到 V = 0 的就停；
 // 否則最多產生 MAX_CANDIDATES 個，回傳 V 最小的那個（可能不合法）
 bool initialPartition(const Hypergraph& g, const Topology& topo, std::mt19937& rng, std::vector<int>& out, bool& legal) {
     const int MAX_CANDIDATES = 8;
 
-    // 虛擬拓樸（見檔頭定義）：給分割用
+    // 虛擬拓樸（見檔頭定義）：給 partition 用
     Topology virt = topo;
     for (int a = 0; a < topo.K; ++a) {
         virt.fpga[a].io = (long long)4e18;

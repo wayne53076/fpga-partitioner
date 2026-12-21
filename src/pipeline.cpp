@@ -14,16 +14,16 @@ bool runPipeline(const Hypergraph& g, const Topology& topo,
                  std::vector<int>& out, bool verbose){
     auto now = [&]() { return timer.elapsed(); };
 
-    // ===== S1 打包 =====
+    // ===== Stage 1 打包（log 標為 [S1]）=====
     std::vector<Level> levels = coarsen(g, topo, /*capRatio=*/0.2,
                                         /*targetNodes=*/std::max(30 * topo.K, 200), rng);
     const int L = (int)levels.size() - 1;
     if (verbose)
         std::fprintf(stderr, "[S1] %d levels, coarsest n=%d  %.2fs\n", L + 1, levels[L].g.n, now());
 
-    // ===== S2 最粗層初始分配 =====
+    // ===== Stage 2 在最小的一層產生初始解（log 標為 [S2]）=====
     // 產生的分配一定符合容量，但可能還有 link / I/O 違規（交給後面的 FM / SA 修）。
-    // 只有容量放不下（包裹太大）時，才退到細一層再試。
+    // 只有容量放不下（節點太大）時，才退到較大的一層再試。
     std::vector<int> assign;
     bool legal = false;
     int lv = L;
@@ -40,11 +40,11 @@ bool runPipeline(const Hypergraph& g, const Topology& topo,
                      lv, levels[lv].g.n, p.tlc(), p.violation(), legal ? " (legal)" : "", now());
     }
 
-    // ===== S3 逐層拆包（第 lv 層 ~ 第 0 層），每層跑 FM =====
-    // 拆包時每個原始節點都留在它包裹的 FPGA 上，所以投影前後 TLC、違規量都完全不變。
+    // ===== Stage 3 逐層 FM（第 lv 層 ~ 第 0 層），每層 FM 後投影到下一層（log 標為 [S3]）=====
+    // 投影時拆出來的每個節點都留在合併後節點所在的 FPGA 上，所以投影前後 TLC、違規量都完全不變。
     // FM 的成本是 TLC + λ × 違規（λ 很大），所以不合法的起點會先被修；
-    // 最後是否合法由 S4 負責（SA 的 λ 會在不合法時自動調大）。
-    // 第 0 層（原始的圖）也在這裡跑 FM，並記錄 best / fallback 給 S4 用：
+    // 最後是否合法由 Stage 4 負責（SA 的 λ 會在不合法時自動調大）。
+    // 第 0 層（原始的圖）也在這裡跑 FM，並記錄 best / fallback 給 Stage 4 用：
     //   best：目前最好的合法解；fallback：完全沒有合法解時，違規最少的分配
     std::vector<int> best, fallback;
     long long bestTlc = -1, fallbackViol = -1;
@@ -80,7 +80,7 @@ bool runPipeline(const Hypergraph& g, const Topology& topo,
         if (l > 0) assign = project(assign, levels[l - 1].toCoarse);
     }
 
-    // ===== S4 原始的圖：低溫 SA =====
+    // ===== Stage 4 在原始的圖上做低溫 SA（log 標為 [S4]）=====
     if (now() < tEnd) {
         // 有合法解就從它開始降 TLC；沒有就從違規最少的分配開始（SA cost function 中的 λ 會自動調大）
         const double saEnd = std::min(tEnd, now() + saSeconds);   // SA 最多跑 saSeconds 秒

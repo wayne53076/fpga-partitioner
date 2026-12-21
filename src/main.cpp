@@ -26,7 +26,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[read] N=%d K=%d M=%zu  %.2fs\n", g.n, topo.K, g.edges.size(), timer.elapsed());
 
     // 多次呼叫 runPipeline（每次的 rng 狀態不同，起點就不同），保留最好的：合法優先，再比 TLC。
-    // 只有 S1、S2 不能中斷，所以用「看過最長的一次」估計下一次要多久，剩餘時間不夠就停。
+    // 只有 Stage 1、Stage 2 不能中斷，所以用「看過最長的一次」估計下一次要多久，剩餘時間不夠就停。
     // （估不準而超過 TIME_LIMIT 時，還有預留的 30 秒可以吸收。）
     std::vector<int> best;
     long long bestTlc = -1;              // -1 = 還沒有合法解

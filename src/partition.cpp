@@ -1,4 +1,4 @@
-// partition.cpp — 增量維護的分配狀態（FM / SA 共用，用在實體拓樸）
+// partition.cpp — 增量維護的分配狀態（FM / SA 共用，用在實際的拓樸）
 //   記錄 TLC、link 違規量 linkViol、IO 超出量 ioOver，並增量計算搬移一個節點後的變化。
 #include "partition.h"
 
@@ -197,7 +197,7 @@ void Partition::move(int v, int toF) {
 }
 
 // 列出節點 v 的鄰居所在、但 v 自己不在的那些 FPGA（不重複），放在 out。
-// 完全沒有對外連線的內部節點會得到空集合，直接跳過。
+// 沒有鄰居 FPGA 的節點（所有鄰居節點都和它在同一顆）會得到空集合，直接跳過。
 // 加入 f 的條件：f 不是 v 現在所在的 fromF，而且這次還沒加過（mark_[f] != stamp_）
 void Partition::neighborTargets(int v, std::vector<int>& out) {
     out.clear();

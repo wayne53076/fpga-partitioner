@@ -3,13 +3,13 @@
 // 四個要素：
 //   1. 解空間：所有「符合容量」的分配。容量是硬限制（超過容量的搬移不會被提出）；
 //      link、IO 是軟限制，允許暫時違反，用 cost 裡的懲罰處理，所以解空間包含不合法的解。
-//   2. 鄰域：每一步隨機挑節點 v，再從「v 的鄰居所在的 FPGA」隨機挑一顆當目標 b，把 v 搬到 b。
-//      v 是內部節點（沒有這種 FPGA），或 b 放不下 v，就跳過這一步。
-//   3. 成本：cost = TLC + λ × (linkViol + ioOver)。
+//   2. 移動（move）：每一步隨機挑節點 v，再從「v 的鄰居所在的 FPGA」隨機挑一顆當目標 b，把 v 搬到 b。
+//      v 沒有鄰居 FPGA（所有鄰居節點都和它在同一顆），或 b 放不下 v，就跳過這一步。
+//   3. cost function：f = TLC + λ × V，V = linkViol + ioOver。
 //      λ 初始 = 2 × 最大 link 成本；
 //      不合法 × lambdaUp（逼它修違規），合法 × lambdaDown（不低於初始值，讓它有空間降 TLC）。
 //   4. 退火排程：
-//      接受規則：Δcost ≤ 0 一定接受；> 0 以 exp(−Δcost / T) 的機率接受。
+//      接受規則：Δf ≤ 0 一定接受；Δf > 0 以 exp(−Δf / T) 的機率接受。
 //      T0：隨機取樣最多 500 個「會變差」的動作，取變差量的第 t0Quantile 分位數當基準 ref，
 //          讓 ref 大小的變差一開始以 startAccept 的機率被接受：exp(−ref / T0) = startAccept。
 //      降溫：依經過的時間比例指數下降，T = T0 × (Tend / T0)^progress，Tend = T0 × Tend_ratio，

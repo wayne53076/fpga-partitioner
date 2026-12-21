@@ -1,6 +1,6 @@
 // fm.h — K-way FM 局部優化（只透過 Partition 的介面操作）
 //
-// 成本 = TLC + λ × V。
+// cost function f = TLC + λ × V（程式裡的 delta 就是報告的 Δf）。
 // 候選：鄰居所在、容量放得下的 FPGA
 // delta(v) = 把 v 搬到最好的候選 FPGA 後，成本 TLC + λ × V 的變化（負 = 變好）
 //            （FM 論文裡的 gain 就是 −delta）

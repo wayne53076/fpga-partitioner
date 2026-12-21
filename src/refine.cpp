@@ -1,7 +1,7 @@
 // refine.cpp — 模擬退火（四個要素的說明見 refine.h）
 //   解空間：符合容量的分配（link、IO 可暫時違反）
-//   鄰域：  把一個節點搬到它的鄰居所在的 FPGA
-//   成本：  TLC + λ × (linkViol + ioOver)，λ 依合法與否自動調整
+//   移動：  把一個節點搬到它的鄰居 FPGA
+//   cost function：f = TLC + λ × (linkViol + ioOver)，λ 依合法與否自動調整
 //   排程：  T0 由取樣的變差量決定，依時間比例指數降溫，記錄看過的最佳合法解
 #include "refine.h"
 
@@ -11,12 +11,12 @@
 namespace {
 
 // 一次嘗試：隨機挑 v，從 v 的鄰居所在的 FPGA 隨機挑目標 b，算出搬過去的 delta。
-// v 是內部節點（沒有這種 FPGA），或 b 放不下 v，就回傳 false（這一步跳過）。
+// v 沒有鄰居 FPGA，或 b 放不下 v，就回傳 false（這一步跳過）。
 bool proposeMove(Partition& p, std::mt19937& rng, std::vector<int>& buf,
                  int& v, int& b, Partition::Delta& d) {
     v = (int)(rng() % p.numNodes());
     p.neighborTargets(v, buf);
-    if (buf.empty()) return false;                 // 內部節點：搬去哪裡都只會變差
+    if (buf.empty()) return false;                 // 沒有鄰居 FPGA：搬去哪裡都只會變差
     b = buf[rng() % buf.size()];
     if (!p.canMove(v, b)) return false;            // 放不下
     d = p.moveDelta(v, b);
@@ -49,10 +49,10 @@ SAResult simulatedAnnealing(Partition& p, const Timer& timer, double timeLimit,
         for (int b = 0; b < K; ++b) maxCost = std::max<long long>(maxCost, topo.cost[a][b]);
     const double lambdaMin = 2.0 * maxCost;
     double lambda = lambdaMin;
-    // Δcost = cost(x′) − cost(x)：從目前的分配 x，換到鄰居 x′ 之後，cost function 變了多少。
+    // Δf = f(x′) − f(x)：從目前的分配 x，做一次移動換到 x′ 之後，cost function 變了多少。
     auto deltaOf = [&](const Partition::Delta& d) { return (double)d.tlc + lambda * (double)d.viol(); };
 
-    // ---- T0：取樣一些移動的「變差量」，取平均或第 t0Quantile 分位數當基準 ref，
+    // ---- T0：取樣一些移動的「變差量」，取第 t0Quantile 分位數當基準 ref，
     //      找一個 T0 讓一個常見的小幅度變差，一開始有 startAccept 的機率被接受：exp(−ref / T0) = startAccept ----
     double T0 = 1.0;
     {
@@ -86,7 +86,7 @@ SAResult simulatedAnnealing(Partition& p, const Timer& timer, double timeLimit,
             double now = timer.elapsed();
             if (now >= timeLimit) break;
             double prog = (now - tStart) / span;
-            T = T0 * std::pow(Tend / T0, prog); // 每 1k 次下降一次溫度
+            T = T0 * std::pow(Tend / T0, prog); // 每 1024 次迭代依經過的時間更新一次溫度
 
             // 每 ~16k 次調整一次 λ
             if ((it & 16383) == 0 && it > 0) {

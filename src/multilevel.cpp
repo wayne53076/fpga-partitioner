@@ -1,4 +1,4 @@
-// multilevel.cpp — 打包（coarsening）與拆包（projection）
+// multilevel.cpp — 打包（coarsening）與投影（projection）
 #include "multilevel.h"
 
 #include <algorithm>
@@ -56,7 +56,7 @@ std::vector<int> computeMatching(const Hypergraph& g, const Topology& topo,
         for (int u : touched) {
             if (g.nodeRes[v][0] + g.nodeRes[u][0] <= limit[0] &&
                 g.nodeRes[v][1] + g.nodeRes[u][1] <= limit[1]) {
-                // 包裹越大通常分數也會越高，為了盡量讓小包裹 merge，讓分數除以包裹大小
+                // 節點越大通常分數也會越高，為了盡量讓小節點合併，讓分數除以節點大小
                 double size = g.nodeRes[u][0] + g.nodeRes[u][1];
                 double score = rating[u] / size; // 平均每個原始節點，和 v 的連結有多強
                 if (score > bestScore) { bestScore = score; best = u; }
@@ -89,7 +89,7 @@ Hypergraph contract(const Hypergraph& g, const std::vector<int>& match, int numC
         Hyperedge ne;
         ne.w = he.w;                    // 權重不變
         ne.src = match[he.src];         // source 換成新編號
-        seen[ne.src] = i;               // 去掉和 src 同包的 sink
+        seen[ne.src] = i;               // 去掉和 source 在同一個新節點裡的 sink
         for (int t : he.sinks) {
             int u = match[t];
             if (seen[u] != i) { // 這個 sink 還沒被加進去，打包只會使 sink 越來越少
@@ -97,7 +97,7 @@ Hypergraph contract(const Hypergraph& g, const std::vector<int>& match, int numC
                 ne.sinks.push_back(u); 
             }
         }
-        // 如果所有 sink 都和 source 在同一個包裹，這條 hyper edge 就消失了
+        // 如果所有 sink 都和 source 在同一個新節點裡，這條超邊就消失了
         if (!ne.sinks.empty()) c.edges.push_back(std::move(ne));
     }
     c.buildIncidence();
