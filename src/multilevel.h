@@ -10,7 +10,7 @@ struct Level {
 };
 
 // 一輪配對：用 w(e)/(|e|-1) 累加連結強度，跳過大超邊；
-// 合併後 type1、type2 各自不能超過 capRatio * 最小 FPGA 容量。
+// 合併後 type1、type2 各自不能超過 capRatio * (容量有大於 0 的 FPGA 的平均)。
 // 回傳 match[v] = 新節點編號，numCoarse 為新節點數。
 std::vector<int> computeMatching(const Hypergraph& g, const Topology& topo,
                                  double capRatio, std::mt19937& rng, int& numCoarse);
